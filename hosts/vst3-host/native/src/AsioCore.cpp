@@ -135,4 +135,161 @@ namespace soundor::vst3host
         selected.inputChannelIndex = static_cast<size_t>(oneBasedInput - 1);
         return selected;
     }
+
+    bool extractPlanarStereo(std::span<const uint8_t> outputBytes, size_t frames, std::span<float> outLeft,
+                             std::span<float> outRight) noexcept
+    {
+        if (outLeft.size() < frames || outRight.size() < frames)
+            return false;
+        const size_t channelBytes = frames * sizeof(float);
+        if (frames > 0 && channelBytes / sizeof(float) != frames)
+            return false;
+        if (outputBytes.size() < channelBytes * 2)
+            return false;
+        if (frames == 0)
+            return true;
+        std::memcpy(outLeft.data(), outputBytes.data(), channelBytes);
+        std::memcpy(outRight.data(), outputBytes.data() + channelBytes, channelBytes);
+        return true;
+    }
+
+    AsioSessionController::AsioSessionController(AsioSessionHooks hooks) : hooks_(std::move(hooks)) {}
+
+    AsioSessionResult AsioSessionController::run()
+    {
+        std::string error;
+        auto fail = [&](const char* fallback) -> AsioSessionResult
+        {
+            result_.exitCode = 1;
+            result_.error = error.empty() ? fallback : error;
+            shutdown();
+            return result_;
+        };
+
+        if (hooks_.initAudioBackend && ! hooks_.initAudioBackend(error))
+            return fail("failed to initialize ASIO audio backend");
+        audioBackendInitialized_ = true;
+
+        if (hooks_.openStream && ! hooks_.openStream(error))
+            return fail("failed to open ASIO stream");
+        streamOpened_ = true;
+
+        if (hooks_.loadPlugin && ! hooks_.loadPlugin(error))
+            return fail("failed to load VST3 plugin");
+        pluginLoaded_ = true;
+
+        if (hooks_.openEditor)
+        {
+            auto onClosed = [this, alive = alive_]
+            {
+                if (alive->load(std::memory_order_acquire))
+                    requestClose();
+            };
+            if (! hooks_.openEditor(std::move(onClosed), error))
+                return fail("failed to open plugin editor");
+            editorOpened_ = true;
+        }
+
+        if (! exitLatched_)
+        {
+            if (hooks_.startStream && ! hooks_.startStream(error))
+                return fail("failed to start ASIO stream");
+            streamStarted_ = true;
+
+            if (hooks_.startTimer)
+            {
+                timerStarted_ = true;
+                hooks_.startTimer(
+                    [this, alive = alive_]
+                    {
+                        if (alive->load(std::memory_order_acquire))
+                            onWatchdogTick();
+                    });
+            }
+
+            if (! exitLatched_ && hooks_.runLoop)
+                hooks_.runLoop();
+        }
+
+        shutdown();
+        return result_;
+    }
+
+    void AsioSessionController::requestClose()
+    {
+        if (exitLatched_)
+            return;
+        exitLatched_ = true;
+        if (hooks_.quitLoop)
+            hooks_.quitLoop();
+    }
+
+    void AsioSessionController::onWatchdogTick()
+    {
+        if (exitLatched_)
+            return;
+        if (hooks_.stats != nullptr && hooks_.stats->fatalError.load(std::memory_order_acquire))
+        {
+            result_.callbackFailed = true;
+            result_.exitCode = 1;
+            if (result_.error.empty())
+                result_.error = "ASIO audio callback encountered a fatal error";
+            requestClose();
+            return;
+        }
+        if (hooks_.stats != nullptr && hooks_.stats->callbacks.load(std::memory_order_relaxed) == 0
+            && hooks_.elapsedMsSinceStart && hooks_.elapsedMsSinceStart() >= hooks_.firstCallbackTimeoutMs)
+        {
+            result_.timedOutWaitingForCallback = true;
+            result_.exitCode = 1;
+            if (result_.error.empty())
+                result_.error = "no ASIO audio callback arrived within " + std::to_string(hooks_.firstCallbackTimeoutMs)
+                                + " ms";
+            requestClose();
+        }
+    }
+
+    void AsioSessionController::shutdown()
+    {
+        if (shutdownDone_)
+            return;
+        shutdownDone_ = true;
+        alive_->store(false, std::memory_order_release);
+
+        if (timerStarted_ && hooks_.cancelTimer)
+            hooks_.cancelTimer();
+        if (hooks_.invalidateQueuedWork)
+            hooks_.invalidateQueuedWork();
+        if (hooks_.gate != nullptr)
+            hooks_.gate->beginShutdown();
+
+        bool streamClean = true;
+        if (streamStarted_ && hooks_.stopStream && ! hooks_.stopStream())
+            streamClean = false;
+        if (streamOpened_ && streamClean && hooks_.closeStream && ! hooks_.closeStream())
+            streamClean = false;
+
+        if (! streamClean)
+        {
+            result_.preservedCallbackResources = true;
+            if (result_.exitCode == 0)
+                result_.exitCode = 1;
+            if (result_.error.empty())
+                result_.error = "failed to stop or close ASIO stream; preserving callback-owned resources";
+            return;
+        }
+
+        if (streamStarted_ && hooks_.gate != nullptr)
+            hooks_.gate->waitForCallbacksToFinish();
+        if (editorOpened_ && hooks_.closeEditor)
+            hooks_.closeEditor();
+        if (streamOpened_ && hooks_.destroyCallbackState)
+            hooks_.destroyCallbackState();
+        if (pluginLoaded_ && hooks_.destroyPlugin)
+            hooks_.destroyPlugin();
+        if (audioBackendInitialized_ && hooks_.terminateAudioBackend)
+            hooks_.terminateAudioBackend();
+        if (hooks_.uninitOle)
+            hooks_.uninitOle();
+    }
 } // namespace soundor::vst3host
