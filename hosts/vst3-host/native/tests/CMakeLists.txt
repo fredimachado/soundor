@@ -12,6 +12,14 @@ target_link_libraries(soundor_vst3_host_selftest PRIVATE Threads::Threads)
 soundor_vst3_host_warnings(soundor_vst3_host_selftest)
 add_test(NAME soundor_vst3_host_selftest COMMAND soundor_vst3_host_selftest)
 
+add_executable(soundor_vst3_host_asio_test
+  asio/AsioTests.cpp
+  ../src/AsioCore.cpp)
+target_include_directories(soundor_vst3_host_asio_test PRIVATE ../src)
+target_link_libraries(soundor_vst3_host_asio_test PRIVATE Threads::Threads)
+soundor_vst3_host_warnings(soundor_vst3_host_asio_test)
+add_test(NAME soundor_vst3_host_asio_test COMMAND soundor_vst3_host_asio_test)
+
 # ── SoundorHostFixtures.vst3 ─────────────────────────────────────────────────
 
 set(sdk "${SOUNDOR_VST3_SDK_DIR}")
