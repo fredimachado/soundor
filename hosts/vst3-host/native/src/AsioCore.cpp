@@ -795,7 +795,7 @@ namespace soundor::vst3host
 
     void AsioSessionController::handleCandidateFailure(const std::optional<AudioSettings>& rollback, std::string error)
     {
-        if (std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
+        if (exitLatched_ || std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
             return;
 
         if (rollback.has_value())
@@ -821,7 +821,7 @@ namespace soundor::vst3host
     void AsioSessionController::startCandidate(const AudioSettings& candidate, std::optional<AudioSettings> rollback,
                                                bool saveOnConfirm, bool fromInvalidation)
     {
-        if (std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
+        if (exitLatched_ || std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
             return;
 
         if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
@@ -837,11 +837,15 @@ namespace soundor::vst3host
             if (! hooks_.refreshDevices(refreshed, error))
             {
                 devices_.clear();
+                if (exitLatched_)
+                    return;
                 handleCandidateFailure(rollback,
                                        error.empty() ? "failed to refresh ASIO device list" : std::move(error));
                 return;
             }
             devices_ = std::move(refreshed);
+            if (exitLatched_)
+                return;
         }
 
         SelectedAsioDevice selected;
@@ -876,23 +880,39 @@ namespace soundor::vst3host
                                              : std::move(error));
                 return;
             }
+            if (exitLatched_)
+                return;
             handleCandidateFailure(rollback, error.empty() ? "failed to open ASIO stream" : std::move(error));
             return;
         }
 
         active_ = attempt;
+        if (exitLatched_)
+        {
+            (void)teardownActiveAttempt(false);
+            return;
+        }
 
         if (hooks_.preparePlugin && ! hooks_.preparePlugin(active_->report, candidate, *active_, error))
         {
             if (! teardownActiveAttempt(false))
                 return;
+            if (exitLatched_)
+                return;
             handleCandidateFailure(rollback, error.empty() ? "failed to configure VST3 plugin" : std::move(error));
+            return;
+        }
+        if (exitLatched_)
+        {
+            (void)teardownActiveAttempt(false);
             return;
         }
 
         if (hooks_.generation && hooks_.generation() != active_->startGeneration)
         {
             if (! teardownActiveAttempt(false))
+                return;
+            if (exitLatched_)
                 return;
             handleCandidateFailure(rollback, "ASIO driver configuration changed before stream start");
             return;
@@ -903,7 +923,14 @@ namespace soundor::vst3host
         {
             if (! teardownActiveAttempt(true))
                 return;
+            if (exitLatched_)
+                return;
             handleCandidateFailure(rollback, error.empty() ? "failed to start ASIO stream" : std::move(error));
+            return;
+        }
+        if (exitLatched_)
+        {
+            (void)teardownActiveAttempt(false);
             return;
         }
 
@@ -1044,6 +1071,8 @@ namespace soundor::vst3host
             inTransition_ = true;
             if (! teardownActiveAttempt(false))
                 return;
+            if (exitLatched_)
+                return;
             startCandidate(current, std::nullopt, false, false);
             return;
         }
@@ -1066,23 +1095,15 @@ namespace soundor::vst3host
 
         if (inPanel_)
         {
+            // During a vendor modal control panel, latch lock-free atomic
+            // signals only; defer driver queries (queryLiveRate /
+            // isStreamActive) until openControlPanel returns.
+            if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+                panelFatal_ = true;
             if (hooks_.generation && hooks_.generation() != active_->startGeneration)
                 panelInvalidated_ = true;
-            if (hooks_.queryLiveRate)
-            {
-                double liveRate = 0.0;
-                if (! hooks_.queryLiveRate(liveRate) || ! std::isfinite(liveRate) || liveRate <= 0.0
-                    || std::fabs(liveRate - active_->report.rate) > 1e-3)
-                    panelInvalidated_ = true;
-            }
             if (active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire))
                 panelFatal_ = true;
-            if (hooks_.isStreamActive)
-            {
-                const auto streamActive = hooks_.isStreamActive();
-                if (! streamActive.has_value() || ! *streamActive)
-                    panelFatal_ = true;
-            }
             return;
         }
 
@@ -1136,6 +1157,8 @@ namespace soundor::vst3host
 
             if (processed > 0)
             {
+                if (exitLatched_)
+                    return;
                 const bool shouldSave = savePending_;
                 savePending_ = false;
                 active_->lastProcessedBlocks = processed;
@@ -1177,6 +1200,8 @@ namespace soundor::vst3host
                 const bool alreadyReopened = fromInvalidation_;
                 if (! teardownActiveAttempt(false))
                     return;
+                if (exitLatched_)
+                    return;
                 if (! alreadyReopened)
                     startCandidate(current, std::nullopt, false, true);
                 else
@@ -1215,7 +1240,7 @@ namespace soundor::vst3host
 
     void AsioSessionController::requestClose()
     {
-        if (exitLatched_)
+        if (exitLatched_ || std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
             return;
         exitLatched_ = true;
         if (hooks_.onFatalShutdown)

@@ -979,6 +979,8 @@ namespace
         int pluginConfigureCalls = 0;
         int editorOpenCalls = 0;
         int panelCalls = 0;
+        int queryLiveRateCalls = 0;
+        int isStreamActiveCalls = 0;
         int saveCalls = 0;
         int saveErrorCalls = 0;
         int fatalShutdownCalls = 0;
@@ -1025,6 +1027,9 @@ namespace
         std::unique_ptr<FakeAttemptState> state;
 
         std::function<void(FakeAsioEnv&, const AudioSettings&, AsioAttempt&)> onOpen;
+        std::function<void(FakeAsioEnv&)> onPreparePlugin;
+        std::function<void(FakeAsioEnv&)> onStartAttempt;
+        std::function<void(FakeAsioEnv&)> onCloseAttempt;
         std::function<void(FakeAsioEnv&)> onPanel;
         std::function<void(FakeAsioEnv&)> onBeforeGateDrain;
         std::function<void(FakeAsioEnv&)> onStateChanged;
@@ -1091,6 +1096,8 @@ namespace
                                          AsioAttempt& attempt, std::string& error)
             {
                 order.emplace_back("preparePlugin");
+                if (onPreparePlugin)
+                    onPreparePlugin(*this);
                 if (failPreparePlugin)
                 {
                     error = "plugin configure failed";
@@ -1121,6 +1128,8 @@ namespace
             {
                 ++startCalls;
                 order.emplace_back("startAttempt");
+                if (onStartAttempt)
+                    onStartAttempt(*this);
                 if (failStart)
                 {
                     error = "start failed";
@@ -1130,7 +1139,11 @@ namespace
                 return true;
             };
 
-            hooks.isStreamActive = [this]() -> std::optional<bool> { return isActiveResult; };
+            hooks.isStreamActive = [this]() -> std::optional<bool>
+            {
+                ++isStreamActiveCalls;
+                return isActiveResult;
+            };
             hooks.isStreamStopped = [this]() -> std::optional<bool> { return isStoppedResult; };
 
             hooks.stopAttempt = [this]
@@ -1157,6 +1170,8 @@ namespace
             {
                 ++closeCalls;
                 order.emplace_back("closeAttempt");
+                if (onCloseAttempt)
+                    onCloseAttempt(*this);
                 if (failClose || closePreserved)
                 {
                     preserved = closePreserved;
@@ -1188,6 +1203,7 @@ namespace
 
             hooks.queryLiveRate = [this](double& outRate)
             {
+                ++queryLiveRateCalls;
                 if (! liveRateValid)
                     return false;
                 outRate = liveRate;
@@ -1534,6 +1550,143 @@ namespace
             CHECK(! env.oleAlive);
             CHECK(env.openCalls == 0);
         }
+
+        // 8. Tick while inPanel must NOT call vendor driver functions (queryLiveRate / isStreamActive);
+        //    only atomic signals are latched and driver queries are deferred until panel returns.
+        {
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            int rateCallsDuringPanel = -1;
+            int activeCallsDuringPanel = -1;
+            env.onPanel = [&](FakeAsioEnv& e)
+            {
+                const int rateBefore = e.queryLiveRateCalls;
+                const int activeBefore = e.isStreamActiveCalls;
+                e.nowMs += 200;
+                controllerPtr->tick();
+                rateCallsDuringPanel = e.queryLiveRateCalls - rateBefore;
+                activeCallsDuringPanel = e.isStreamActiveCalls - activeBefore;
+            };
+
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            const int rateBeforePanel = env.queryLiveRateCalls;
+            controller.panel("AXE IO ASIO");
+            CHECK(rateCallsDuringPanel == 0);
+            CHECK(activeCallsDuringPanel == 0);
+            CHECK(env.queryLiveRateCalls > rateBeforePanel);
+            controller.shutdown();
+        }
+
+        // 9. Nested requestClose() during openAttempt, preparePlugin, startAttempt, or tick teardown
+        //    must stop before starting, confirming/saving, rolling back, or reopening.
+        {
+            // 9a: close during openAttempt -> skips preparePlugin and startAttempt.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onOpen = [&](FakeAsioEnv&, const AudioSettings&, AsioAttempt&)
+            {
+                if (controllerPtr != nullptr)
+                    controllerPtr->requestClose();
+            };
+            AsioSessionController controller(env.makeHooks(true));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            CHECK(controller.exitRequested());
+            CHECK(env.pluginLoadCalls == 0);
+            CHECK(env.startCalls == 0);
+            CHECK(env.saveCalls == 0);
+            CHECK(! env.streamOpen);
+            controller.shutdown();
+        }
+        {
+            // 9b: close during preparePlugin -> skips startAttempt and does not roll back or save.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onPreparePlugin = [&](FakeAsioEnv&)
+            {
+                if (controllerPtr != nullptr && env.openCalls == 2)
+                    controllerPtr->requestClose();
+            };
+            AsioSessionController controller(env.makeHooks(true));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(env.saveCalls == 1);
+
+            controller.apply(AudioSettings { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 64 });
+            CHECK(controller.exitRequested());
+            CHECK(env.startCalls == 1);
+            CHECK(env.openCalls == 2); // no rollback
+            CHECK(env.saveCalls == 1);
+            CHECK(! env.streamOpen);
+            controller.shutdown();
+        }
+        {
+            // 9c: close during startAttempt -> tears down cleanly and never saves or rolls back.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onStartAttempt = [&](FakeAsioEnv&)
+            {
+                if (controllerPtr != nullptr)
+                    controllerPtr->requestClose();
+            };
+            AsioSessionController controller(env.makeHooks(true));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            CHECK(controller.exitRequested());
+            CHECK(! env.streamOpen);
+            CHECK(env.saveCalls == 0);
+            controller.shutdown();
+        }
+        {
+            // 9d: close during tick() teardown before invalidation reopen -> must NOT reopen.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onCloseAttempt = [&](FakeAsioEnv&)
+            {
+                if (controllerPtr != nullptr)
+                    controllerPtr->requestClose();
+            };
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            env.generation.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(controller.exitRequested());
+            CHECK(env.openCalls == 1);
+            CHECK(! env.streamOpen);
+            controller.shutdown();
+        }
+
+        // 10. Rate notification during close increments generation safely, and next apply snapshots
+        //     fresh generation without busy-loop restarting.
+        {
+            FakeAsioEnv env;
+            env.onCloseAttempt = [](FakeAsioEnv& e) { e.generation.fetch_add(1, std::memory_order_release); };
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            const AudioSettings next { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 64 };
+            controller.apply(next);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            CHECK(env.openCalls == 2);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            controller.shutdown();
+        }
     }
 
     void testRecovery()
@@ -1670,7 +1823,8 @@ namespace
             CHECK(env.paInitialized);
         }
 
-        // 4. Failed-open disposal failure enters terminal Preserved immediately without rollback.
+        // 4. Failed-open disposal failure enters terminal Preserved immediately without rollback;
+        //    subsequent apply/panel/tick/requestClose/shutdown never close, retry, or destroy resources.
         {
             FakeAsioEnv env;
             env.failOpen = true;
@@ -1679,8 +1833,20 @@ namespace
             controller.apply(good);
             CHECK(std::holds_alternative<Preserved>(controller.playback()));
             CHECK(env.openCalls == 1);
+
+            env.failOpen = false;
+            env.openPreserved = false;
+            controller.apply(good);
+            controller.panel("AXE IO ASIO");
+            controller.tick();
+            controller.requestClose();
             controller.shutdown();
+            CHECK(std::holds_alternative<Preserved>(controller.playback()));
+            CHECK(env.openCalls == 1);
+            CHECK(env.closeCalls == 0);
+            CHECK(env.destroyStateCalls == 0);
             CHECK(env.paInitialized);
+            CHECK(env.oleAlive);
         }
 
         // 5. Failed-close disposal failure enters terminal Preserved without destroying callback state.
@@ -2166,6 +2332,38 @@ namespace
         CHECK(patched.find(
                   "ASIOGetLatencies( &stream->asioInputLatencyFrames, &stream->asioOutputLatencyFrames ) == ASE_OK")
               != std::string::npos);
+
+        // Lifetime-independent expected rate bits: published before ASIOCreateBuffers, cleared on close/error,
+        // and read in sampleRateChanged without touching non-atomic theAsioStream (and using %f format).
+        const size_t createBuffers = patched.find("ASIOCreateBuffers( stream->asioBufferInfos,");
+        const size_t publishRate =
+            patched.find("InterlockedExchange64(&soundorAsioExpectedRateBits_, soundorDoubleToBits(sampleRate));");
+        CHECK(createBuffers != std::string::npos);
+        CHECK(publishRate != std::string::npos);
+        CHECK(publishRate < createBuffers);
+
+        const size_t rateChangedFn = patched.find("static void sampleRateChanged(ASIOSampleRate sRate)\n{");
+        const size_t asioMessagesFn = patched.find("static ASIOInt32 asioMessages(", rateChangedFn);
+        CHECK(rateChangedFn != std::string::npos && asioMessagesFn != std::string::npos
+              && asioMessagesFn > rateChangedFn);
+        if (rateChangedFn != std::string::npos && asioMessagesFn != std::string::npos && asioMessagesFn > rateChangedFn)
+        {
+            const std::string_view rateBody(patched.data() + rateChangedFn, asioMessagesFn - rateChangedFn);
+            CHECK(rateBody.find("theAsioStream") == std::string_view::npos);
+            CHECK(rateBody.find("InterlockedCompareExchange64(&soundorAsioExpectedRateBits_, 0, 0)")
+                  != std::string_view::npos);
+            CHECK(rateBody.find("sampleRateChanged : %f") != std::string_view::npos);
+            CHECK(rateBody.find("sampleRateChanged : %d") == std::string_view::npos);
+        }
+        const std::string clearRate = "InterlockedExchange64(&soundorAsioExpectedRateBits_, 0);";
+        size_t clearCount = 0;
+        size_t clearPos = 0;
+        while ((clearPos = patched.find(clearRate, clearPos)) != std::string::npos)
+        {
+            ++clearCount;
+            clearPos += clearRate.size();
+        }
+        CHECK(clearCount == 2);
 
         // Upstream source tree must remain unmodified (safe for external source overrides).
         CHECK(upstream.find("ASIOSetSampleRate(") != std::string::npos);

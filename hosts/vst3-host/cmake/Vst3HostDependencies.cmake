@@ -316,7 +316,8 @@ if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
     "ASIOInt32 asioMessages def")
 
   # 2. Private lock-free state accessors for invalidation generation, uncertain
-  #    disposal preservation, latency validity, and actual driver buffer frames.
+  #    disposal preservation, latency validity, expected rate bits, and actual
+  #    driver buffer frames.
   soundor_pa_replace_required(soundor_pa_asio_updated
     [=[static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */]=]
 [=[static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */
@@ -324,6 +325,21 @@ static volatile LONG soundorAsioGeneration_ = 0;
 static volatile LONG soundorAsioPreserved_ = 0;
 static volatile LONG soundorAsioLatencyValid_ = 0;
 static volatile LONG soundorAsioDriverFrames_ = 0;
+static volatile LONG64 soundorAsioExpectedRateBits_ = 0;
+
+static LONG64 soundorDoubleToBits(double value)
+{
+    LONG64 bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static double soundorBitsToDouble(LONG64 bits)
+{
+    double value = 0.0;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
 
 extern "C" unsigned long SoundorAsioGeneration()
 {
@@ -380,7 +396,14 @@ extern "C" unsigned long SoundorAsioDriverFrames()
     }]=]
     "non-mutating ValidateAndSetSampleRate")
 
-  # 4. Check ASIOGetLatencies and publish actual framesPerHostBuffer.
+  # 4. Publish expected rate bits before ASIOCreateBuffers (lifetime-independent
+  #    for sampleRateChanged), check ASIOGetLatencies, and publish driver frames.
+  soundor_pa_replace_required(soundor_pa_asio_updated
+    [=[    asioError = ASIOCreateBuffers( stream->asioBufferInfos,]=]
+[=[    InterlockedExchange64(&soundorAsioExpectedRateBits_, soundorDoubleToBits(sampleRate));
+    asioError = ASIOCreateBuffers( stream->asioBufferInfos,]=]
+    "publish expected sample rate before ASIOCreateBuffers")
+
   soundor_pa_replace_required(soundor_pa_asio_updated
     [=[    ASIOGetLatencies( &stream->asioInputLatencyFrames, &stream->asioOutputLatencyFrames );]=]
 [=[    stream->asioInputLatencyFrames = 0;
@@ -423,6 +446,7 @@ extern "C" unsigned long SoundorAsioDriverFrames()
         }
         asioBuffersCreated = 0;
     }
+    InterlockedExchange64(&soundorAsioExpectedRateBits_, 0);
     if( stream )]=]
     "OpenStream checked disposal before free")
 
@@ -490,6 +514,7 @@ extern "C" unsigned long SoundorAsioDriverFrames()
 
     UnloadAsioDriver();
     theAsioStream = 0;
+    InterlockedExchange64(&soundorAsioExpectedRateBits_, 0);
     InterlockedExchange(&soundorAsioDriverFrames_, 0);
     InterlockedExchange(&soundorAsioLatencyValid_, 0);
 
@@ -528,14 +553,20 @@ extern "C" unsigned long SoundorAsioDriverFrames()
 }]=]
     "CloseStream checked disposal before free")
 
-  # 6. Increment invalidation generation on genuine/invalid sampleRateChanged,
-  #    kAsioBufferSizeChange, kAsioResetRequest, and kAsioLatenciesChanged.
+  # 6. Increment invalidation generation on genuine/invalid sampleRateChanged
+  #    using lifetime-independent expected rate bits (never touching non-atomic
+  #    theAsioStream), plus kAsioBufferSizeChange, kAsioResetRequest, and
+  #    kAsioLatenciesChanged.
   soundor_pa_replace_required(soundor_pa_asio_updated
 [=[    (void) sRate; /* unused parameter */
     PA_DEBUG( ("sampleRateChanged : %d \n", sRate));]=]
-[=[    if( !theAsioStream || !(sRate > 0.0) || sRate != theAsioStream->streamRepresentation.streamInfo.sampleRate )
+[=[    const LONG64 expectedBits = InterlockedCompareExchange64(&soundorAsioExpectedRateBits_, 0, 0);
+    double expectedRate = 0.0;
+    if( expectedBits != 0 )
+        expectedRate = soundorBitsToDouble(expectedBits);
+    if( expectedBits == 0 || !(sRate > 0.0) || !(sRate == expectedRate) )
         InterlockedIncrement(&soundorAsioGeneration_);
-    PA_DEBUG( ("sampleRateChanged : %f \n", sRate));]=]
+    PA_DEBUG( ("sampleRateChanged : %f \n", (double)sRate));]=]
     "sampleRateChanged invalidation")
 
   soundor_pa_replace_required(soundor_pa_asio_updated

@@ -832,12 +832,17 @@ namespace soundor::vst3host
             }
         };
 
-        void retainPreservedPlayer(std::unique_ptr<AsioPlayer> player)
+        // Intentionally relinquish ownership on terminal Preserved exit:
+        // a static container destructor would still destroy Plugin,
+        // AsioCallbackState, and EventLoop during CRT exit while an unstopped
+        // or undisposed ASIO callback could still be executing.
+        void retainPreservedPlayer(std::unique_ptr<AsioPlayer> player) noexcept
         {
-            static std::mutex mu;
-            static std::vector<std::unique_ptr<AsioPlayer>> retained;
-            const std::scoped_lock lock(mu);
-            retained.push_back(std::move(player));
+            static std::atomic<AsioPlayer*> preservedPlayer { nullptr };
+            AsioPlayer* raw = player.release();
+            AsioPlayer* expected = nullptr;
+            (void)preservedPlayer.compare_exchange_strong(expected, raw, std::memory_order_release,
+                                                          std::memory_order_relaxed);
         }
 
         int runAsioList()
@@ -918,6 +923,15 @@ namespace soundor::vst3host
             }
 
             player->controller->apply(initial);
+            if (std::holds_alternative<Preserved>(player->controller->playback())
+                || player->controller->result().preservedCallbackResources)
+            {
+                const AsioSessionResult result = player->controller->result();
+                if (! result.error.empty())
+                    std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
+                retainPreservedPlayer(std::move(player));
+                return result.exitCode != 0 ? result.exitCode : 1;
+            }
             if (const auto* idle = std::get_if<Idle>(&player->controller->playback()))
             {
                 std::fprintf(stderr, "soundor-vst3-host: %s\n", idle->error.c_str());
