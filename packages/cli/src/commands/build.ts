@@ -76,11 +76,6 @@ export async function runBuild(
   const target = options.target;
   if (target !== undefined && target !== 'standalone')
     throw new ConfigError('validation', 'Expected --target standalone');
-  if (target && debug)
-    throw new ConfigError(
-      'validation',
-      '--target standalone requires a release build',
-    );
   if (
     !target &&
     options.runtime === undefined &&
@@ -91,15 +86,6 @@ export async function runBuild(
       `${debug ? '--debug' : '--out'} needs a runtime: soundor build vst3 ${debug ? '--debug' : '--out <dir>'}`,
     );
   const config = await parseConfig({ path: configPath });
-  if (
-    debug &&
-    resolveRuntime(config, options.runtime!).runtime.capabilities?.devtools ===
-      undefined
-  )
-    throw new ConfigError(
-      'validation',
-      `The ${options.runtime} runtime has no debug build: --debug is for runtimes with DevTools`,
-    );
   const mode = debug ? 'debug' : 'production';
   // Every runtime is resolved, and its compatibility checked, before anything
   // is generated or bundled.
@@ -116,6 +102,14 @@ export async function runBuild(
         resolvedRuntimes.length
           ? 'Select one runtime for --target standalone'
           : 'No selected runtime supports --target standalone. Configure vst3Runtime() with standalone support.',
+      );
+  }
+  if (debug) {
+    const selected = resolvedRuntimes[0]!.runtime;
+    if (selected.capabilities?.devtools === undefined)
+      throw new ConfigError(
+        'validation',
+        `The ${selected.id} runtime has no debug build: --debug is for runtimes with DevTools`,
       );
   }
   const runtimeIds = resolvedRuntimes.map((resolved) => resolved.config.id);
@@ -157,7 +151,7 @@ export async function runBuild(
       let dist = paths.dist;
       if (options.out !== undefined) dist = resolve(cwd, options.out);
       else if (debug)
-        dist = resolve(root, '.soundor', 'debug', runtimeEntry.id);
+        dist = resolve(root, '.soundor', 'debug', target ?? runtimeEntry.id);
       else if (target) dist = resolve(root, '.soundor', 'dist', target);
 
       await runPhase(resolved, 'build', config, {
@@ -200,7 +194,8 @@ export const buildCommand = defineCommand({
     },
     target: {
       type: 'string',
-      description: 'Package a standalone desktop player (--target standalone)',
+      description:
+        'Package a desktop player (ASIO, or file playback with --debug)',
     },
     config: {
       type: 'string',
@@ -209,7 +204,7 @@ export const buildCommand = defineCommand({
     debug: {
       type: 'boolean',
       description:
-        'A Debug build with DevTools, for tests; never ship it (needs a runtime)',
+        'A Debug build with DevTools, for tests only (needs a runtime or target)',
     },
     out: {
       type: 'string',

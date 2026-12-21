@@ -35,6 +35,23 @@ For live auditioning, select a WAV, MP3, or FLAC file in the host or call
 `host.setAudio({ file })` with its path. The file loops through the plugin
 while live audio is running and the transport is playing.
 
+## Windows debug file player
+
+Run `soundor build --target standalone --debug` in a project with the VST3
+runtime. The app and ZIP go under `.soundor/debug/standalone`. The package
+includes a debug VST3 with DevTools for local testing only.
+
+The editor opens with the development host controls visible and playback
+stopped. In **Audio**, choose **Open audio file…**, select a short WAV, MP3
+or FLAC clip and press **Play**. Audio loops through the plugin on the
+default Windows output. **Pause** keeps the playhead in place and **Stop**
+rewinds. This mode uses neither ASIO nor microphone input and leaves the
+live player's settings alone.
+
+To test packaging, set `SOUNDOR_TEST_DEBUG_STANDALONE_VST3` to a trusted
+debug VST3 bundle and run `pnpm exec vitest run --config vitest.native.config.ts tests/native/standalone.test.ts`
+in this directory. The test extracts the ZIP and checks the plugin offline.
+
 ## Windows ASIO live play (opt-in)
 
 An opt-in, JUCE-free Windows x64 build (`SOUNDOR_VST3_HOST_ASIO=ON`, default

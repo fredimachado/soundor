@@ -495,32 +495,32 @@ async function vst3Build(
       ? resolve(ctx.paths.root, player.icon)
       : undefined;
   if (standalone) {
-    if (debug || machine(deps).target !== 'windows-x64')
-      throw new EnvError(
-        'The standalone ASIO player requires a Windows x64 release build.',
-      );
+    if (machine(deps).target !== 'windows-x64')
+      throw new EnvError('The standalone player requires Windows x64.');
     if (icon && !(deps.exists ?? existsSync)(icon))
       throw new EnvError(`Standalone icon not found: ${icon}`);
   }
+  const variant = debug ? 'debug' : 'release';
+  const cache = join(
+    ctx.paths.cache,
+    debug ? 'standalone-debug' : 'standalone',
+  );
   const bundle = await buildPlugin(
     config,
     ctx,
-    debug
-      ? { variant: 'debug', out: ctx.paths.dist, label: 'debug' }
-      : {
-          variant: 'release',
-          out: standalone
-            ? join(ctx.paths.cache, 'standalone', 'plugin')
-            : ctx.paths.dist,
-          label: 'release',
-        },
+    {
+      variant,
+      out: standalone ? join(cache, 'plugin') : ctx.paths.dist,
+      label: variant,
+    },
     deps,
   );
   if (standalone) {
     ctx.signal.throwIfAborted();
     await packageStandalone({
       bundle,
-      build: join(ctx.paths.cache, 'standalone', 'host'),
+      build: join(cache, 'host'),
+      debug,
       out: ctx.paths.dist,
       ...(player?.name && { name: player.name }),
       ...(icon && { icon }),

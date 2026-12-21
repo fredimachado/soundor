@@ -61,6 +61,14 @@ namespace soundor::vst3host
             error = "the host interface's window is not a Win32 window";
             return nullptr;
         }
+#if defined(SOUNDOR_STANDALONE_ICON)
+        SendMessageW(parent, WM_SETICON, ICON_BIG,
+                     reinterpret_cast<LPARAM>(LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1))));
+        SendMessageW(parent, WM_SETICON, ICON_SMALL,
+                     reinterpret_cast<LPARAM>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                                         LR_SHARED)));
+#endif
         return std::make_unique<WindowsEditorArea>(parent);
     }
 } // namespace soundor::vst3host

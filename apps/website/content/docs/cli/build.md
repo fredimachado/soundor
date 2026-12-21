@@ -5,7 +5,7 @@ description: 'Builds the plugin for release: one production UI bundle, then ever
 
 ```sh
 soundor build [runtime] [--config <path>] [--out <dir>]
-soundor build --target standalone [--config <path>] [--out <dir>]
+soundor build --target standalone [--debug] [--config <path>] [--out <dir>]
 soundor build <runtime> --debug [--config <path>] [--out <dir>]
 ```
 
@@ -18,7 +18,7 @@ with it.
 | `runtime`             | Only this runtime: `soundor build web`. All of them without.                      |
 | `--config <path>`     | The config to use, instead of finding `soundor.config.ts`.                        |
 | `--out <dir>`         | Output directory, relative to the current directory. Specify a runtime or target. |
-| `--target standalone` | Package a Windows ASIO player from a release VST3.                                |
+| `--target standalone` | Windows ASIO player, or a file player with `--debug`.                             |
 | `--debug`             | A [debug build](#debug-builds), for tests. Needs a runtime with DevTools.         |
 
 ## What each runtime makes
@@ -56,6 +56,29 @@ control the file name, icon, toolbar and initial buffer size.
 These unsigned builds are for local testing. Before distribution, review
 the plugin and ASIO SDK terms, required notices and source obligations.
 Packaging does not sign the app or grant redistribution rights.
+
+### Debug file player
+
+On Windows x64, build a local practice and testing app with the VST3 runtime
+and the same build tools as the ASIO player.
+
+```sh
+soundor build --target standalone --debug
+```
+
+The app folder and ZIP appear under `.soundor/debug/standalone/` or
+`--out`. The player uses the configured icon and adds ` Debug` to the
+app name. It includes the debug plugin with DevTools. **Never ship it.**
+
+Open the app, choose **Open audio file…** in the **Audio** panel, select
+a WAV, MP3 or FLAC clip, then press **Play**. The clip loops through your
+plugin and plays on the default Windows output. Volume starts at 25%.
+**Pause** holds your place. **Stop** rewinds to the beginning.
+
+Use short clips. Each decoded or converted audio buffer is limited to
+64 MiB. The player opens no microphone or ASIO driver and leaves live
+settings and sessions untouched. Toolbar and ASIO buffer options apply
+only to the live player.
 
 ## Debug builds
 

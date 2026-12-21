@@ -267,14 +267,41 @@ describe('runBuild', () => {
     });
   });
 
-  it('rejects unsupported or debug packaging before generation', async () => {
+  it('selects only the standalone provider for a separate debug build', async () => {
+    await writeConfig(root, ['web', 'vst3'], {
+      devtools: true,
+      standalone: { name: 'Player' },
+    });
+    await runBuild({ cwd: root, target: 'standalone', debug: true });
+    expect(globalThis.__soundorBuildEvents).toEqual([
+      'gen:vst3:debug',
+      'build:vst3:debug',
+    ]);
+    const file = (folder: string) =>
+      readFile(
+        join(root, '.soundor', folder, 'standalone', 'player.json'),
+        'utf8',
+      );
+    await expect(file('debug')).resolves.toBe('{"name":"Player"}');
+    await expect(file('dist')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rejects a standalone provider without debug support', async () => {
+    await writeConfig(root, ['vst3']);
+    await expect(
+      runBuild({ cwd: root, target: 'standalone', debug: true }),
+    ).rejects.toThrow(/no debug build/);
+    expect(globalThis.__soundorBuildEvents).toEqual([]);
+  });
+
+  it('rejects unsupported packaging before generation', async () => {
     await writeConfig(root, ['web']);
     await expect(runBuild({ cwd: root, target: 'standalone' })).rejects.toThrow(
       /supports --target/,
     );
     await expect(
       runBuild({ cwd: root, target: 'standalone', debug: true }),
-    ).rejects.toThrow(/release build/);
+    ).rejects.toThrow(/supports --target/);
     await expect(runBuild({ cwd: root, target: 'unknown' })).rejects.toThrow(
       /--target standalone/,
     );
@@ -383,7 +410,7 @@ function runtime(id) {
       if (id === ${JSON.stringify(options.fail)}) throw new Error('build failed for ' + id);
       globalThis.__soundorBuildUi = ctx.ui;
       if (ctx.target === 'standalone')
-        await ctx.fs.write(ctx.paths.dist + '/player.json', JSON.stringify(_config.standalone));
+        await ctx.fs.write(ctx.paths.dist + '/player.json', JSON.stringify(_config.standalone ?? {}));
       if ('native' in ctx) throw new Error('Obsolete Rust context');
       await ctx.fs.write(ctx.paths.dist + '/library.txt', ctx.lib.manifest);
       await ctx.fs.write(ctx.paths.dist + '/artifact.txt', id + ':' + ctx.mode + '\\n');

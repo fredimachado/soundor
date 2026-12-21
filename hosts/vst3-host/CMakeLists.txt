@@ -31,6 +31,7 @@ option(SOUNDOR_VST3_HOST_WARNINGS_AS_ERRORS "Treat warnings in the host's own so
 option(SOUNDOR_VST3_HOST_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(SOUNDOR_VST3_HOST_CLANG_TIDY "Check the host's own sources with clang-tidy" OFF)
 option(SOUNDOR_VST3_HOST_ASIO "Enable opt-in Windows ASIO live-play mode (PortAudio + Steinberg ASIO SDK)" OFF)
+option(SOUNDOR_STANDALONE_DEBUG "Package the Windows file player with the development host interface" OFF)
 
 if(SOUNDOR_VST3_HOST_ASIO AND NOT WIN32)
   message(FATAL_ERROR "SOUNDOR_VST3_HOST_ASIO is only supported on Windows.")
@@ -143,20 +144,22 @@ endfunction()
 
 configure_file(native/src/Version.h.in "${CMAKE_BINARY_DIR}/generated/Version.h" @ONLY)
 
-add_executable(soundor-vst3-host
-  native/src/Bundle.cpp
-  native/src/HostContext.cpp
+set(soundor_interface_sources
   native/src/HostInterface.cpp
   native/src/HostWindow.cpp
+  native/src/LiveAudio.cpp
+  native/src/Settings.cpp
+  "${SOUNDOR_VST3_HOST_FONTS_SOURCE}")
+add_executable(soundor-vst3-host
+  ${soundor_interface_sources}
+  native/src/Bundle.cpp
+  native/src/HostContext.cpp
   native/src/Ipc.cpp
   native/src/Json.cpp
-  native/src/LiveAudio.cpp
   native/src/MidiInput.cpp
   native/src/Main.cpp
   native/src/Plugin.cpp
-  native/src/Session.cpp
-  native/src/Settings.cpp
-  "${SOUNDOR_VST3_HOST_FONTS_SOURCE}")
+  native/src/Session.cpp)
 if(WIN32)
   target_sources(soundor-vst3-host PRIVATE native/src/EventLoopWindows.cpp native/src/EditorWindowWindows.cpp
                                            native/src/EditorAreaWindows.cpp)
@@ -168,22 +171,33 @@ if(WIN32)
     target_sources(soundor-vst3-host PRIVATE ${asio_sources})
     target_compile_definitions(soundor-vst3-host PRIVATE SOUNDOR_VST3_HOST_HAS_ASIO=1)
     target_link_libraries(soundor-vst3-host PRIVATE portaudio ASIO::host comctl32)
+  endif()
 
-    # GUI-only player. No protocol main, SDL, ImGui or built-in test plugin.
+  if(SOUNDOR_VST3_HOST_ASIO OR SOUNDOR_STANDALONE_DEBUG)
+    # Both players resolve a sibling bundle without the Node protocol client.
     add_executable(soundor-standalone WIN32 EXCLUDE_FROM_ALL
       native/src/StandaloneWindows.cpp native/src/StandaloneWindows.manifest
       native/src/Bundle.cpp native/src/HostContext.cpp
       native/src/Plugin.cpp native/src/Ipc.cpp native/src/Json.cpp
-      native/src/EditorWindowWindows.cpp native/src/EventLoopWindows.cpp ${asio_sources})
+      native/src/EventLoopWindows.cpp)
     target_include_directories(soundor-standalone PRIVATE native/src "${CMAKE_BINARY_DIR}/generated")
-    target_link_libraries(soundor-standalone PRIVATE soundor_vst3_sdk_hosting
-      portaudio ASIO::host comctl32 user32 gdi32)
+    target_link_libraries(soundor-standalone PRIVATE soundor_vst3_sdk_hosting user32 gdi32)
+    if(SOUNDOR_STANDALONE_DEBUG)
+      target_compile_definitions(soundor-standalone PRIVATE SOUNDOR_STANDALONE_DEBUG=1)
+      target_sources(soundor-standalone PRIVATE native/src/FilePlayer.cpp native/src/EditorAreaWindows.cpp
+        ${soundor_interface_sources})
+      target_link_libraries(soundor-standalone PRIVATE soundor_imgui soundor_miniaudio SDL3::SDL3-static)
+    else()
+      target_sources(soundor-standalone PRIVATE native/src/EditorWindowWindows.cpp ${asio_sources})
+      target_link_libraries(soundor-standalone PRIVATE portaudio ASIO::host comctl32)
+      option(SOUNDOR_STANDALONE_TOOLBAR "Show the standalone toolbar by default" ON)
+      set(SOUNDOR_STANDALONE_FRAMES 128 CACHE STRING "First-run ASIO buffer size")
+      target_compile_definitions(soundor-standalone PRIVATE
+        SOUNDOR_STANDALONE_TOOLBAR=$<BOOL:${SOUNDOR_STANDALONE_TOOLBAR}>
+        SOUNDOR_STANDALONE_FRAMES=${SOUNDOR_STANDALONE_FRAMES})
+    endif()
     soundor_vst3_host_warnings(soundor-standalone)
     soundor_vst3_host_output(soundor-standalone RUNTIME "${CMAKE_BINARY_DIR}/bin")
-    option(SOUNDOR_STANDALONE_TOOLBAR "Show the standalone toolbar by default" ON)
-    set(SOUNDOR_STANDALONE_FRAMES 128 CACHE STRING "First-run ASIO buffer size")
-    set_source_files_properties(native/src/StandaloneWindows.cpp PROPERTIES COMPILE_DEFINITIONS
-      "SOUNDOR_STANDALONE_TOOLBAR=$<BOOL:${SOUNDOR_STANDALONE_TOOLBAR}>;SOUNDOR_STANDALONE_FRAMES=${SOUNDOR_STANDALONE_FRAMES}")
     set(SOUNDOR_STANDALONE_ICON "" CACHE FILEPATH "Optional Windows application icon (.ico)")
     if(SOUNDOR_STANDALONE_ICON)
       configure_file("${SOUNDOR_STANDALONE_ICON}" "${CMAKE_BINARY_DIR}/generated/application.ico" COPYONLY)
@@ -192,10 +206,12 @@ if(WIN32)
       target_sources(soundor-standalone PRIVATE native/src/StandaloneIcon.rc)
       target_compile_definitions(soundor-standalone PRIVATE SOUNDOR_STANDALONE_ICON=1)
     endif()
-    configure_file("${SOUNDOR_PORTAUDIO_DIR}/LICENSE.txt" "standalone-licenses/PortAudio.txt" COPYONLY)
-    configure_file("${SOUNDOR_ASIO_ROOT}/LICENSE.txt" "standalone-licenses/ASIO.txt" COPYONLY)
-    configure_file("${SOUNDOR_ASIO_ROOT}/common/LICENSE.txt" "standalone-licenses/ASIO-common.txt" COPYONLY)
-    configure_file("${sdk}/pluginterfaces/LICENSE.txt" "standalone-licenses/VST3.txt" COPYONLY)
+    if(NOT SOUNDOR_STANDALONE_DEBUG)
+      configure_file("${SOUNDOR_PORTAUDIO_DIR}/LICENSE.txt" "standalone-licenses/PortAudio.txt" COPYONLY)
+      configure_file("${SOUNDOR_ASIO_ROOT}/LICENSE.txt" "standalone-licenses/ASIO.txt" COPYONLY)
+      configure_file("${SOUNDOR_ASIO_ROOT}/common/LICENSE.txt" "standalone-licenses/ASIO-common.txt" COPYONLY)
+      configure_file("${sdk}/pluginterfaces/LICENSE.txt" "standalone-licenses/VST3.txt" COPYONLY)
+    endif()
   endif()
 elseif(APPLE)
   target_sources(soundor-vst3-host PRIVATE native/src/EventLoopMac.mm native/src/EditorWindowMac.mm

@@ -52,9 +52,17 @@ foreach(entry IN LISTS entries)
   endif()
 endforeach()
 
+# The debug VST3 carries DevTools. The player itself always uses the release
+# C runtime so it does not need Visual Studio's debug DLLs.
+if(PLAYER_DEBUG)
+  string(APPEND app " Debug")
+  set(mode -DSOUNDOR_VST3_HOST_ASIO=OFF -DSOUNDOR_STANDALONE_DEBUG=ON)
+else()
+  set(mode -DSOUNDOR_VST3_HOST_ASIO=ON -DSOUNDOR_STANDALONE_DEBUG=OFF
+    "-DSOUNDOR_STANDALONE_TOOLBAR=${PLAYER_TOOLBAR}" "-DSOUNDOR_STANDALONE_FRAMES=${PLAYER_FRAMES}")
+endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${host}" -B "${build}" -G Ninja
-  -DCMAKE_BUILD_TYPE=Release -DSOUNDOR_VST3_HOST_ASIO=ON "-DSOUNDOR_STANDALONE_ICON=${icon}"
-  "-DSOUNDOR_STANDALONE_TOOLBAR=${PLAYER_TOOLBAR}" "-DSOUNDOR_STANDALONE_FRAMES=${PLAYER_FRAMES}"
+  -DCMAKE_BUILD_TYPE=Release ${mode} "-DSOUNDOR_STANDALONE_ICON=${icon}"
   COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${build}" --target soundor-standalone
   COMMAND_ERROR_IS_FATAL ANY)
@@ -74,13 +82,24 @@ if(NOT "${app}.vst3" STREQUAL "${bundle}")
   set(bin "${staged}/Contents/x86_64-win")
   file(RENAME "${bin}/${bundle}" "${bin}/${app}.vst3")
 endif()
-file(COPY "${build}/standalone-licenses/" DESTINATION "${folder}/licenses")
+if(PLAYER_DEBUG)
+  foreach(component IN ITEMS vst3sdk sdl miniaudio imgui inter)
+    file(COPY "${build}/licenses/${component}" DESTINATION "${folder}/licenses")
+  endforeach()
+  file(COPY_FILE "${host}/NOTICE.md" "${folder}/NOTICE.md")
+  file(WRITE "${folder}/DEBUG.txt" "Local testing only. This plugin includes DevTools. Do not distribute.\nOpen an audio file in the Audio panel, then press Play. Stop rewinds.\n")
+else()
+  file(COPY "${build}/standalone-licenses/" DESTINATION "${folder}/licenses")
+  file(COPY_FILE "${host}/native/tools/StandaloneNotices.txt" "${folder}/NOTICES.txt")
+endif()
 file(COPY_FILE "${host}/LICENSE" "${folder}/licenses/Soundor.txt")
-file(COPY_FILE "${host}/native/tools/StandaloneNotices.txt" "${folder}/NOTICES.txt")
 execute_process(COMMAND "${folder}/${app}.exe" --check WORKING_DIRECTORY "${out}"
   RESULT_VARIABLE check TIMEOUT 30)
 if(NOT check STREQUAL "0")
-  message(FATAL_ERROR "The staged app could not load the VST3 as a mono-to-stereo effect (exit ${check})")
+  if(PLAYER_DEBUG)
+    message(FATAL_ERROR "The file player could not load the VST3 with an active audio output (exit ${check}).")
+  endif()
+  message(FATAL_ERROR "The staged app could not load the VST3 (exit ${check}). ASIO requires a mono-to-stereo effect.")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${app}.zip" --format=zip -- "${app}"
   WORKING_DIRECTORY "${out}" COMMAND_ERROR_IS_FATAL ANY)

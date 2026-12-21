@@ -57,12 +57,12 @@ export function AudioSettingsButton() {
 }
 ```
 
-`openAudioSettings` is `undefined` in a DAW, web preview, or test runtime.
-In the standalone player it returns `true` if the request was queued. The
+`openAudioSettings` is `undefined` in the debug file player, a DAW, web preview,
+or test runtime. In the ASIO player it returns `true` if the request was queued. The
 dialog opens asynchronously. The return value does not report whether the
 user changed any settings.
 
-`getHostState().hostName` reports `Soundor Standalone` in the ASIO player.
+`getHostState().hostName` reports `Soundor Standalone` in both standalone players.
 Use the action itself to decide whether to show the control. The VST3 needs
 a runtime with the `soundor:standalone` module. Rebuild older plugins with
 that runtime before importing it. Packaging an existing bundle leaves its

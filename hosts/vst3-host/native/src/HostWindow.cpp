@@ -246,7 +246,7 @@ namespace soundor::vst3host
         ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
         ImGui_ImplSDLRenderer3_Init(renderer_);
 
-        interface_ = std::make_unique<HostInterface>(loop_, model_, window_, semibold, bare_);
+        interface_ = std::make_unique<HostInterface>(model_, window_, semibold, bare_);
         panelOpen_ = interface_->panelOpen();
         stagePanelOpen_ = panelOpen_;
         applyScale();

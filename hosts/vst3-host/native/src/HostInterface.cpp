@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 
 namespace soundor::vst3host
 {
@@ -140,9 +142,8 @@ namespace soundor::vst3host
         }
     } // namespace
 
-    HostInterface::HostInterface(EventLoop& loop, HostModel& model, SDL_Window* window, ImFont* semibold, bool bare)
+    HostInterface::HostInterface(HostModel& model, SDL_Window* window, ImFont* semibold, bool bare)
         : bare_(bare),
-          loop_(loop),
           model_(model),
           window_(window),
           semibold_(semibold),
@@ -176,8 +177,15 @@ namespace soundor::vst3host
 
     void HostInterface::play()
     {
+        if (model_.filePlayer && model_.audio.input() != AudioInput::file)
+        {
+            chooseFile();
+            return;
+        }
         if (! model_.audio.running())
             startAudio();
+        if (! model_.audio.running())
+            return;
         model_.plugin.editTransport([](Transport& transport) { transport.playing = true; });
     }
 
@@ -210,44 +218,55 @@ namespace soundor::vst3host
 
     void HostInterface::chooseFile()
     {
+        if (selection_.valid())
+            return;
+        // SDL may finish on another thread, even after the window has closed.
+        // Give it only the result channel, never the editor or the event loop.
+        auto result = std::make_unique<std::promise<FileSelection>>();
+        selection_ = result->get_future();
         static const SDL_DialogFileFilter filters[] = { { "Audio (WAV, MP3, FLAC)", "wav;wave;mp3;flac" } };
         SDL_ShowOpenFileDialog(
-            [](void* self, const char* const* files, int /*filter*/)
+            [](void* data, const char* const* files, int /*filter*/)
             {
-                // Any thread; the interface's work is on the main one.
-                if (files != nullptr && files[0] == nullptr)
-                    return;
-                auto* interface = static_cast<HostInterface*>(self);
+                std::unique_ptr<std::promise<FileSelection>> reply(static_cast<std::promise<FileSelection>*>(data));
+                FileSelection selected;
                 if (files == nullptr)
-                {
-                    const std::string error = SDL_GetError();
-                    interface->loop_.post([interface, error]
-                                          { interface->audioFailure_ = "The file picker could not open: " + error; });
-                    return;
-                }
-                const std::string path = files[0];
-                interface->loop_.post(
-                    [interface, path]
-                    {
-                        interface->audioFailure_.clear();
-                        try
-                        {
-                            interface->model_.audio.setInput(AudioInput::file, path);
-                        }
-                        catch (const std::exception& error)
-                        {
-                            interface->audioFailure_ = error.what();
-                        }
-                        interface->audioChanged();
-                    });
+                    selected.error = std::string("The file picker could not open: ") + SDL_GetError();
+                else if (files[0] != nullptr)
+                    selected.path = files[0];
+                reply->set_value(std::move(selected));
             },
-            this, window_, filters, 1, nullptr, false);
+            result.release(), window_, filters, 1, nullptr, false);
+    }
+
+    void HostInterface::pollFileSelection()
+    {
+        if (! selection_.valid() || selection_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return;
+        const auto selected = selection_.get();
+        if (! selected.error.empty())
+            audioFailure_ = selected.error;
+        if (selected.path.empty())
+            return;
+        audioFailure_.clear();
+        try
+        {
+            model_.audio.setInput(AudioInput::file, selected.path);
+            if (model_.filePlayer)
+                model_.plugin.editTransport([](Transport& transport) { transport.samplePosition = 0; });
+        }
+        catch (const std::exception& error)
+        {
+            audioFailure_ = error.what();
+        }
+        audioChanged();
     }
 
     // ── Drawing ──────────────────────────────────────────────────────────
 
     void HostInterface::draw(const InterfaceLayout& layout)
     {
+        pollFileSelection();
         scale_ = layout.scale;
         if (bare_)
         {
@@ -487,7 +506,7 @@ namespace soundor::vst3host
             }
             if (ImGui::IsItemDeactivated())
             {
-                model_.settings.save();
+                model_.saveSettings();
                 audioChanged();
             }
             const float y = min.y + size.y / 2;
@@ -521,12 +540,21 @@ namespace soundor::vst3host
                 play();
         }
         if (iconButton("stop", Icon::stop, "Stop", false))
+        {
             model_.plugin.editTransport(
                 [](Transport& edited)
                 {
                     edited.playing = false;
                     edited.samplePosition = 0;
                 });
+            if (model_.filePlayer)
+            {
+                // Reopening the stream starts the file at frame zero. Pause
+                // leaves the stream open and preserves its read position.
+                model_.audio.stop();
+                audioChanged();
+            }
+        }
         {
             const std::string position = barBeat(transport, model_.plugin.setup().sampleRate);
             const ImVec2 size(48 * scale_, button);
@@ -543,7 +571,7 @@ namespace soundor::vst3host
         {
             panelOpen_ = ! panelOpen_;
             model_.settings.panelOpen = panelOpen_;
-            model_.settings.save();
+            model_.saveSettings();
         }
         ImGui::NewLine();
         dockWidth_ = ImGui::GetWindowSize().x / scale_;
@@ -655,7 +683,7 @@ namespace soundor::vst3host
             {
                 panelOpen_ = false;
                 model_.settings.panelOpen = false;
-                model_.settings.save();
+                model_.saveSettings();
             }
             const ImVec2 min = ImGui::GetItemRectMin();
             const ImVec2 max = ImGui::GetItemRectMax();
@@ -678,7 +706,8 @@ namespace soundor::vst3host
             drawKeyboard();
         drawParameters();
         drawPlugin();
-        drawSettings();
+        if (! model_.filePlayer)
+            drawSettings();
         ImGui::PopItemWidth();
         ImGui::EndChild();
         ImGui::PopStyleVar();
@@ -739,32 +768,44 @@ namespace soundor::vst3host
         if (! section("Audio"))
             return;
         LiveAudio& audio = model_.audio;
-        static constexpr std::array<std::pair<AudioInput, const char*>, 4> inputs { {
-            { AudioInput::oscillator, "Oscillator" },
-            { AudioInput::file, "Audio file…" },
-            { AudioInput::microphone, "Microphone" },
-            { AudioInput::none, "No input" },
-        } };
-        const char* currentLabel = "No input";
-        for (const auto& [input, label] : inputs)
-            if (input == audio.input())
-                currentLabel = label;
-        rowLabel("Input", 132, scale_);
-        if (ImGui::BeginCombo("##input", currentLabel))
+        if (model_.filePlayer)
         {
+            if (audio.input() != AudioInput::file)
+            {
+                if (ImGui::Button("Open audio file…"))
+                    chooseFile();
+                ImGui::TextWrapped("Choose a WAV, MP3 or FLAC file, then press Play to loop it.");
+            }
+        }
+        else
+        {
+            static constexpr std::array<std::pair<AudioInput, const char*>, 4> inputs { {
+                { AudioInput::oscillator, "Oscillator" },
+                { AudioInput::file, "Audio file…" },
+                { AudioInput::microphone, "Microphone" },
+                { AudioInput::none, "No input" },
+            } };
+            const char* currentLabel = "No input";
             for (const auto& [input, label] : inputs)
-                if (ImGui::Selectable(label, input == audio.input()))
-                {
-                    if (input == AudioInput::file)
-                        chooseFile();
-                    else
+                if (input == audio.input())
+                    currentLabel = label;
+            rowLabel("Input", 132, scale_);
+            if (ImGui::BeginCombo("##input", currentLabel))
+            {
+                for (const auto& [input, label] : inputs)
+                    if (ImGui::Selectable(label, input == audio.input()))
                     {
-                        audioFailure_.clear();
-                        audio.setInput(input);
-                        audioChanged();
+                        if (input == AudioInput::file)
+                            chooseFile();
+                        else
+                        {
+                            audioFailure_.clear();
+                            audio.setInput(input);
+                            audioChanged();
+                        }
                     }
-                }
-            ImGui::EndCombo();
+                ImGui::EndCombo();
+            }
         }
 
         ImGui::PushFont(nullptr, 12);
@@ -796,6 +837,8 @@ namespace soundor::vst3host
             }
         ImGui::PopFont();
         ImGui::Spacing();
+        if (model_.filePlayer)
+            return;
         if (ImGui::Button(audio.running() ? "Stop audio###audio-power" : "Start audio###audio-power",
                           ImVec2(132 * scale_, 0)))
         {

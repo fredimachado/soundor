@@ -1,11 +1,16 @@
 // Windows GUI entry point for a portable app. The VST3 and executable share
 // a basename, so moving the application folder doesn't change what it loads.
-#include "AsioCore.h"
+#if defined(SOUNDOR_STANDALONE_DEBUG)
+    #include "FilePlayer.h"
+#else
+    #include "AsioCore.h"
+#endif
 #include "Bundle.h"
 #include "Paths.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace
@@ -36,20 +41,29 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int)
     const bool check = option == L"--check";
     try
     {
+#if defined(SOUNDOR_STANDALONE_DEBUG)
+        if (! option.empty() && ! check)
+            throw std::invalid_argument("Supported option: --check.");
+#else
         if (! option.empty() && ! check && option != L"--no-toolbar")
             throw std::invalid_argument("Supported options are --check and --no-toolbar.");
+#endif
         const auto path = pluginPath();
         const auto bundle = fromPath(path);
         const auto validation = checkBundle(bundle);
         if (! validation.code.empty())
             throw std::runtime_error(validation.message
                                      + "\nExtract the entire ZIP and keep the .vst3 folder beside the application.");
+#if defined(SOUNDOR_STANDALONE_DEBUG)
+        return runFilePlayer(bundle, check);
+#else
         if (check)
             return checkStandalonePlugin(bundle);
         Restore request {};
         request.bundle = bundle;
         request.toolbar = SOUNDOR_STANDALONE_TOOLBAR != 0 && option != L"--no-toolbar";
         return runStandalone(request, SOUNDOR_STANDALONE_FRAMES);
+#endif
     }
     catch (const std::exception& error)
     {

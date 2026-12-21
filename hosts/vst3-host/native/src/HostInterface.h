@@ -19,6 +19,7 @@
 #include "Settings.h"
 
 #include <functional>
+#include <future>
 #include <optional>
 #include <string>
 #include <utility>
@@ -37,6 +38,14 @@ namespace soundor::vst3host
         Settings& settings;
         /** Emits a protocol event (changes made in the interface). */
         std::function<void(const std::string& event, Json params)> emit;
+        /** The standalone file player never reads or writes development host preferences. */
+        bool filePlayer = false;
+
+        void saveSettings() const
+        {
+            if (! filePlayer)
+                settings.save();
+        }
     };
 
     struct InterfaceLayout
@@ -69,7 +78,7 @@ namespace soundor::vst3host
     class HostInterface
     {
     public:
-        HostInterface(EventLoop& loop, HostModel& model, SDL_Window* window, ImFont* semibold, bool bare);
+        HostInterface(HostModel& model, SDL_Window* window, ImFont* semibold, bool bare);
 
         void draw(const InterfaceLayout& layout);
         /** A grip drag, consumed after the interface finishes drawing. */
@@ -111,11 +120,17 @@ namespace soundor::vst3host
         void startAudio();
         void play();
         void chooseFile();
+        void pollFileSelection();
         void audioChanged() const;
         void noteOn(int pitch);
         void noteOff();
 
-        EventLoop& loop_;
+        struct FileSelection
+        {
+            std::string path;
+            std::string error;
+        };
+        std::future<FileSelection> selection_;
         HostModel& model_;
         SDL_Window* window_;
         ImFont* semibold_;

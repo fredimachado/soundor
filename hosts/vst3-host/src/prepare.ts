@@ -446,11 +446,14 @@ export async function packageStandalone(options: {
   icon?: string;
   toolbar?: boolean;
   bufferSize?: number;
+  /** File auditioning with the native host interface, without ASIO. */
+  debug?: boolean;
 }): Promise<void> {
   const { env } = await buildEnvironment();
   run(
     'cmake',
     [
+      `-DPLAYER_DEBUG=${options.debug ? 'ON' : 'OFF'}`,
       `-DPLAYER_BUNDLE=${options.bundle}`,
       `-DPLAYER_BUILD=${options.build}`,
       `-DPLAYER_OUT=${options.out}`,
