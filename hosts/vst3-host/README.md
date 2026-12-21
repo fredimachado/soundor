@@ -37,13 +37,19 @@ while live audio is running and the transport is playing.
 
 ## CoreAudio and ALSA live players
 
-The Linux player asks PortAudio to prioritize its ALSA callback thread and
-can run with ordinary scheduling when permission is denied. It requests
-three periods by default. Choose two for the previous latency target or
-four for extra buffering, then apply. The device can negotiate a different
-buffer size. The VST3 still processes the selected number of frames.
+The Linux player uses libasound directly. Choose a duplex `hw:` PCM for
+direct hardware access. Software PCMs such as `default` may add buffering.
+If an earlier build saved a different device name, select the device again.
+The player prefers 48 kHz, then 44.1 kHz, from rates supported in both directions.
+It supports interleaved float and signed 16-, 24- and 32-bit PCM.
 
-The panel counts callbacks with input and output buffer errors separately.
+Start at 128 frames and three periods. The panel displays negotiated
+period size, capture and playback buffer capacities in frames, whether ALSA
+linked the streams and whether the audio thread obtained real-time priority.
+The VST3 processes one negotiated period at a time. On a buffer error the
+worker stops both streams, primes playback with silence and restarts the pair.
+
+The panel counts input and output buffer errors separately.
 Audio load estimates the fraction of real time used for processing. Skipped
 blocks count callbacks silenced while the plug-in was busy. Restarting the
 stream resets the counters.
@@ -64,7 +70,7 @@ packages contain notices and are written under `build/native-player/packages`.
 
 Select a duplex device, input channel or pair, stereo output pair and
 buffer size. Start at a low listening level. **Start audio** opens the
-stream at the device's default rate. On macOS grant microphone permission
+stream. On macOS the device supplies the default rate. Grant microphone permission
 for capture. **Apply** restarts the stream. **Stop** releases it and
 **Refresh** rescans. The player saves routing after processing and saves
 the VST3 session on normal close, both by class ID.

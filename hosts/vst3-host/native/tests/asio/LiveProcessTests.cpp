@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
@@ -66,6 +67,32 @@ try
     {
         // The CTest environment supplies one named, hardware-free ALSA PCM.
         const std::filesystem::path file(argv[2]);
+        const auto devices = alsaDevices();
+        require(devices.size() == 1 && devices[0].name == "soundor_test", "virtual PCM discovery failed");
+        {
+            std::atomic<unsigned> calls { 0 };
+            AlsaStream transport(devices.front(), 2, 2, 128, 3);
+            require(transport.rate == 48000 && transport.frames == 128 && transport.buffer == 384
+                        && transport.captureBuffer == 384,
+                    "ALSA did not negotiate the requested timing");
+            transport.start(
+                [&](const float* const* in, float** out, size_t frames)
+                {
+                    if (frames != 128 || in[0][0] != 0.25F || in[1][0] != -0.5F)
+                        return false;
+                    std::copy_n(in[0], frames, out[0]);
+                    std::copy_n(in[1], frames, out[1]);
+                    ++calls;
+                    return true;
+                });
+            for (int n = 0; n < 200 && calls < 64; ++n)
+            {
+                transport.check();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            require(calls >= 64 && transport.inputErrors >= 1 && transport.outputErrors >= 1,
+                    "ALSA did not resume after capture and playback xruns");
+        }
         for (int periods : { 2, 3, 4 })
         {
             const bool stereo = periods == 4;

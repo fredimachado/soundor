@@ -153,10 +153,10 @@ if((WIN32 AND SOUNDOR_VST3_HOST_ASIO) OR SOUNDOR_NATIVE_PLAYER)
     target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopMac.mm)
     target_link_libraries(soundor_vst3_host_live_test PRIVATE "-framework Cocoa")
   else()
-    target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopLinux.cpp ../src/NativeAudio.cpp
+    target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopLinux.cpp ../src/NativeAudio.cpp ../src/AlsaStream.cpp
       ../src/AsioCore.cpp ../src/SessionStorage.cpp)
     target_compile_definitions(soundor_vst3_host_live_test PRIVATE SOUNDOR_STANDALONE_FRAMES=128 SOUNDOR_STANDALONE_TOOLBAR=1)
-    target_link_libraries(soundor_vst3_host_live_test PRIVATE portaudio soundor_imgui SDL3::SDL3-static)
+    target_link_libraries(soundor_vst3_host_live_test PRIVATE ALSA::ALSA Threads::Threads soundor_imgui SDL3::SDL3-static)
     # Only this CTest process loads the virtual PCM. No installation or system ALSA changes.
     add_library(soundor_test_pcm MODULE fixtures/TestPcm.c)
     set_target_properties(soundor_test_pcm PROPERTIES C_VISIBILITY_PRESET default)
@@ -164,7 +164,7 @@ if((WIN32 AND SOUNDOR_VST3_HOST_ASIO) OR SOUNDOR_NATIVE_PLAYER)
     target_link_libraries(soundor_test_pcm PRIVATE ALSA::ALSA)
     add_dependencies(soundor_vst3_host_live_test soundor_test_pcm)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test-pcm.conf"
-      CONTENT "pcm_type.soundor_test { lib \"$<TARGET_FILE:soundor_test_pcm>\" }\npcm.soundor_test { type soundor_test }\n")
+      CONTENT "pcm_type.soundor_test { lib \"$<TARGET_FILE:soundor_test_pcm>\" }\npcm.soundor_test { type soundor_test hint { show on description \"Virtual duplex\" } }\n")
     add_test(NAME soundor_vst3_host_alsa_test COMMAND soundor_vst3_host_live_test "${bundle}"
       "${CMAKE_CURRENT_BINARY_DIR}/routing.json")
     set_tests_properties(soundor_vst3_host_alsa_test PROPERTIES

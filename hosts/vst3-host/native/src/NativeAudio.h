@@ -6,7 +6,11 @@
 #include "HostInterface.h"
 #include "LiveProcess.h"
 
-#include <portaudio.h>
+#if defined(__APPLE__)
+    #include <portaudio.h>
+#else
+    #include "AlsaStream.h"
+#endif
 
 #include <chrono>
 
@@ -30,6 +34,7 @@ namespace soundor::vst3host
         void check();
 
     private:
+#if defined(__APPLE__)
         struct Device
         {
             PaDeviceIndex index;
@@ -38,6 +43,9 @@ namespace soundor::vst3host
             int outputs;
             double rate;
         };
+#else
+        using Device = AlsaDevice;
+#endif
         enum class Command
         {
             none,
@@ -49,8 +57,11 @@ namespace soundor::vst3host
         void refresh();
         const Device* selected() const;
         void start();
+        bool processBlock(const float* const* in, float** out, size_t frames) noexcept;
+#if defined(__APPLE__)
         static int callback(const void*, void*, unsigned long, const PaStreamCallbackTimeInfo*, PaStreamCallbackFlags,
                             void*) noexcept;
+#endif
 
         Plugin& plugin_;
         const LiveLayout layout_;
@@ -66,20 +77,24 @@ namespace soundor::vst3host
         Command command_ = Command::none;
         std::string message_;
         std::string status_;
-        bool initialized_ = false;
         bool confirmed_ = false;
         bool saved_ = false;
+#if defined(__APPLE__)
+        bool initialized_ = false;
         PaStream* stream_ = nullptr;
+        std::atomic<unsigned> inputErrors_ { 0 };
+        std::atomic<unsigned> outputErrors_ { 0 };
+#else
+        std::unique_ptr<AlsaStream> stream_;
+#endif
 
-        // Prepared before StartStream and held until CloseStream returns.
+        // All callback storage lives until the stream has stopped.
         std::unique_ptr<LiveProcess> process_;
         AsioMonitor monitor_;
         Render render_;
         size_t inputCount_ = 0;
         size_t outputCount_ = 0;
         std::atomic<unsigned> blocks_ { 0 };
-        std::atomic<unsigned> inputErrors_ { 0 };
-        std::atomic<unsigned> outputErrors_ { 0 };
         std::atomic<unsigned> skipped_ { 0 };
         std::atomic<bool> failed_ { false };
         unsigned lastBlocks_ = 0;

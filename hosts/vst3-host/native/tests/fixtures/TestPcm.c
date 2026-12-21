@@ -1,12 +1,16 @@
-// A clocked, stereo test PCM. Capture produces silence and playback is discarded.
-// ALSA's built-in null PCM reports an unbounded channel count to PortAudio.
+// Clocked stereo PCM. Inject one capture overrun and one playback underrun per open.
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
-// Playback must poll as writable even before its first block starts the device.
+struct test_pcm
+{
+    snd_pcm_ioplug_t io;
+    unsigned transfers;
+};
 static int start_pcm(snd_pcm_ioplug_t* io)
 {
     const long period = (long)(io->period_size * 1000000000ULL / io->rate);
@@ -44,9 +48,21 @@ static int events(snd_pcm_ioplug_t* io, struct pollfd* descriptors, unsigned cou
 static snd_pcm_sframes_t transfer(snd_pcm_ioplug_t* io, const snd_pcm_channel_area_t* areas, snd_pcm_uframes_t offset,
                                   snd_pcm_uframes_t frames)
 {
+    struct test_pcm* test = (struct test_pcm*)io;
+    if (++test->transfers == (io->stream == SND_PCM_STREAM_CAPTURE ? 12U : 26U))
+        return -EPIPE;
     if (io->stream == SND_PCM_STREAM_CAPTURE)
-        snd_pcm_areas_silence(areas, offset, io->channels, frames, io->format);
-    return frames;
+    {
+        // A packed 24-bit stereo signal at +0.25 and -0.5. Force short reads
+        // and writes to exercise the transport's partial transfer loop.
+        const unsigned char pair[] = { 0, 0, 0x20, 0, 0, 0xc0 };
+        unsigned char* dest = (unsigned char*)areas[0].addr + offset * 6;
+        for (snd_pcm_uframes_t i = 0; i < frames; ++i)
+            memcpy(dest + i * 6, pair, sizeof pair);
+    }
+    // Inject xruns at a block boundary first. ALSA can mask an EPIPE
+    // after a partial transfer by returning the successful frame count.
+    return test->transfers > 32 && frames > 80 ? 80 : (snd_pcm_sframes_t)frames;
 }
 
 static int close_pcm(snd_pcm_ioplug_t* io)
@@ -66,7 +82,7 @@ static const snd_pcm_ioplug_callback_t callbacks = { .prepare = start_pcm,
 
 SND_PCM_PLUGIN_DEFINE_FUNC(soundor_test)
 {
-    snd_pcm_ioplug_t* io = calloc(1, sizeof *io);
+    snd_pcm_ioplug_t* io = calloc(1, sizeof(struct test_pcm));
     if (! io)
         return -ENOMEM;
     io->version = SND_PCM_IOPLUG_VERSION;
@@ -86,8 +102,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundor_test)
         close_pcm(io);
         return result;
     }
-    const unsigned access = SND_PCM_ACCESS_RW_NONINTERLEAVED;
-    const unsigned format = SND_PCM_FORMAT_FLOAT_LE;
+    const unsigned access = SND_PCM_ACCESS_RW_INTERLEAVED;
+    const unsigned format = SND_PCM_FORMAT_S24_3LE;
     if (snd_pcm_ioplug_set_param_list(io, SND_PCM_IOPLUG_HW_ACCESS, 1, &access) < 0
         || snd_pcm_ioplug_set_param_list(io, SND_PCM_IOPLUG_HW_FORMAT, 1, &format) < 0
         || snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_RATE, 48000, 48000) < 0

@@ -55,19 +55,18 @@ input and two outputs, a mono input or stereo pair and an output pair.
 Lower your monitor level before selecting **Start audio**. Use **Apply**
 after changing settings. **Stop** releases the device and **Refresh**
 rescans the device list. Reopen the panel with the settings button below
-the editor. The player uses the device's default sample rate. The buffer
-size controls the processing block and the device may use a different
-hardware period.
+the editor. macOS uses the device's default sample rate.
 
 On macOS, click a field to expand its choices inside the panel. Click a
 value to select it and close the list. Scroll within long lists to see
 more devices or channels.
 
-On Linux, **ALSA periods** requests two periods for lower latency, three
-by default, or four for more buffering. Select **Apply** after changing it.
-The player remembers the choice once audio runs. If buffer errors increase,
-try another period before increasing the processing block size. The reported
-I/O latency comes from the driver. It does not include the effect's latency.
+On Linux, choose a duplex ALSA device. The native player prefers 48 kHz
+then 44.1 kHz and negotiates one common rate and period size. Start with
+128 frames and three **ALSA periods**. Click **Apply** and check the actual
+period and buffer sizes in the panel. These are frame counts, not measured
+round-trip latency. Try four periods if you hear dropouts. The player saves
+working settings after processing starts.
 
 A single input feeds both sides of a stereo effect. With a pair, the
 player requests stereo input and averages left and right if the effect

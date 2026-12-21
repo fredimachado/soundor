@@ -192,9 +192,8 @@ configure_file("${SOUNDOR_MINIAUDIO_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/licenses/
 configure_file("${SOUNDOR_IMGUI_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/imgui/LICENSE.txt" COPYONLY)
 configure_file("${SOUNDOR_INTER_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/inter/LICENSE.txt" COPYONLY)
 
-# The native players use the same pinned PortAudio sources. Only the
-# opt-in Windows ASIO build needs Steinberg's driver SDK or ASIO patches.
-if(SOUNDOR_VST3_HOST_ASIO OR SOUNDOR_NATIVE_PLAYER)
+# Windows ASIO and macOS CoreAudio use PortAudio. Linux uses libasound directly.
+if(SOUNDOR_VST3_HOST_ASIO OR (APPLE AND SOUNDOR_NATIVE_PLAYER))
   set(SOUNDOR_PORTAUDIO_REVISION "628552cae0e9fefc3d035cc86ad93fa7574928cf")
   set(SOUNDOR_PORTAUDIO_SHA256 "b1e9c9e1e1dd34095cb32947390ea93a02eb982c39c8a84f8e1c83d1ffd9ede3")
   soundor_vst3_host_archive(soundor_portaudio
@@ -202,15 +201,8 @@ if(SOUNDOR_VST3_HOST_ASIO OR SOUNDOR_NATIVE_PLAYER)
     ${SOUNDOR_PORTAUDIO_SHA256} "portaudio-${SOUNDOR_PORTAUDIO_REVISION}.tar.gz" SOUNDOR_PORTAUDIO_DIR)
 endif()
 
-if(SOUNDOR_NATIVE_PLAYER)
+if(APPLE AND SOUNDOR_NATIVE_PLAYER)
   set(PA_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  set(PA_USE_JACK OFF CACHE BOOL "" FORCE)
-  set(PA_USE_PULSEAUDIO OFF CACHE BOOL "" FORCE)
-  set(PA_USE_OSS OFF CACHE BOOL "" FORCE)
-  if(NOT APPLE)
-    find_package(ALSA REQUIRED)
-    set(PA_USE_ALSA ON CACHE BOOL "" FORCE)
-  endif()
   add_subdirectory("${SOUNDOR_PORTAUDIO_DIR}" "${CMAKE_BINARY_DIR}/_deps/portaudio-build" EXCLUDE_FROM_ALL SYSTEM)
   configure_file("${SOUNDOR_PORTAUDIO_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/PortAudio.txt" COPYONLY)
 endif()

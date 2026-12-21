@@ -2,10 +2,6 @@
 
 #include "imgui.h"
 
-#if defined(__linux__)
-    #include <pa_linux_alsa.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -23,15 +19,15 @@ namespace soundor::vst3host
 #if defined(__APPLE__)
         constexpr auto api = paCoreAudio;
         constexpr auto backend = "CoreAudio";
-#else
-        constexpr auto api = paALSA;
-        constexpr auto backend = "ALSA";
-#endif
         void requireAudio(PaError result)
         {
             if (result < 0)
                 throw std::runtime_error(Pa_GetErrorText(result));
         }
+
+#else
+        constexpr auto backend = "ALSA (native)";
+#endif
 
         std::string channels(int first, bool stereo)
         {
@@ -52,8 +48,10 @@ namespace soundor::vst3host
     NativeAudio::~NativeAudio()
     {
         stop();
+#if defined(__APPLE__)
         if (initialized_)
             Pa_Terminate();
+#endif
     }
 
     void NativeAudio::initialize()
@@ -85,6 +83,7 @@ namespace soundor::vst3host
     {
         stop();
         devices_.clear();
+#if defined(__APPLE__)
         if (initialized_)
         {
             initialized_ = false;
@@ -108,6 +107,9 @@ namespace soundor::vst3host
                                  .outputs = std::min(device->maxOutputChannels, 1024),
                                  .rate = device->defaultSampleRate });
         }
+#else
+        devices_ = alsaDevices();
+#endif
         if (devices_.empty())
             message_ = "No interface with input and stereo output. Connect an interface and refresh.";
         else if (draft_.driver.empty())
@@ -129,6 +131,7 @@ namespace soundor::vst3host
 
     void NativeAudio::stop()
     {
+#if defined(__APPLE__)
         if (stream_)
         {
             if (Pa_IsStreamActive(stream_) == 1)
@@ -142,6 +145,9 @@ namespace soundor::vst3host
             }
             stream_ = nullptr;
         }
+#else
+        stream_.reset();
+#endif
         process_.reset();
         monitor_.inputPeak.store(0);
         monitor_.outputPeak.store(0);
@@ -158,13 +164,9 @@ namespace soundor::vst3host
             throw std::runtime_error("Choose available input and output channels.");
         stop();
         active_ = draft_;
-#if defined(__linux__)
-        // PortAudio's ALSA backend adds one hardware period to suggestedLatency
-        // when sizing the ring. Leave the callback and VST3 block size alone.
-        const double latency = static_cast<double>(active_.frames * (active_.alsaPeriods - 1)) / device->rate;
-#else
+        Setup setup;
+#if defined(__APPLE__)
         const double latency = static_cast<double>(active_.frames) / device->rate;
-#endif
         PaStreamParameters in { device->index, std::max(lastInput, std::min(2, device->inputs)),
                                 paFloat32 | paNonInterleaved, latency, nullptr };
         PaStreamParameters out { device->index, active_.firstOutput + 1, paFloat32 | paNonInterleaved, latency,
@@ -190,36 +192,48 @@ namespace soundor::vst3host
         const auto* info = Pa_GetStreamInfo(stream_);
         if (! info || info->sampleRate <= 0)
             throw std::runtime_error("The interface did not provide a sample rate.");
-        Setup setup;
         setup.sampleRate = info->sampleRate;
         setup.blockSize = active_.frames;
-        layout_.configure(plugin_, setup, active_.stereoInput);
-        process_ = std::make_unique<LiveProcess>(plugin_);
-        render_ = { .capacity = static_cast<size_t>(active_.frames),
-                    .monitor = &monitor_,
-                    .stereoInput = active_.stereoInput };
         inputCount_ = static_cast<size_t>(in.channelCount);
         outputCount_ = static_cast<size_t>(out.channelCount);
-        blocks_ = 0;
         inputErrors_ = 0;
         outputErrors_ = 0;
+#else
+        stream_ = std::make_unique<AlsaStream>(*device, std::max(lastInput, std::min(2, device->inputs)),
+                                               active_.firstOutput + 1, active_.frames, active_.alsaPeriods);
+        setup.sampleRate = stream_->rate;
+        setup.blockSize = stream_->frames;
+        inputCount_ = static_cast<size_t>(stream_->inputs);
+        outputCount_ = static_cast<size_t>(stream_->outputs);
+#endif
+        layout_.configure(plugin_, setup, active_.stereoInput);
+        process_ = std::make_unique<LiveProcess>(plugin_);
+        render_ = { .capacity = static_cast<size_t>(setup.blockSize),
+                    .monitor = &monitor_,
+                    .stereoInput = active_.stereoInput };
+        blocks_ = 0;
         skipped_ = 0;
         lastBlocks_ = 0;
         saved_ = false;
         failed_ = false;
+        progress_ = std::chrono::steady_clock::now();
         char status[240] {};
+#if defined(__APPLE__)
         std::snprintf(status, sizeof status, "%.0f Hz / %d frames\nPlugin %d in / %d out\nReported I/O %.2f ms",
                       info->sampleRate, active_.frames, plugin_.mainInputChannels(), plugin_.mainOutputChannels(),
                       (info->inputLatency + info->outputLatency) * 1000);
-        status_ = status;
-        progress_ = std::chrono::steady_clock::now();
-#if defined(__linux__)
-        // PortAudio falls back to normal scheduling if FIFO permission is denied.
-        PaAlsa_EnableRealtimeScheduling(stream_, 1);
-#endif
         requireAudio(Pa_StartStream(stream_));
+#else
+        std::snprintf(status, sizeof status, "%d Hz / %d frames per period\nBuffer: %lu in / %lu out\n%s",
+                      stream_->rate, stream_->frames, stream_->captureBuffer, stream_->buffer,
+                      stream_->linked ? "Linked duplex" : "Unlinked duplex");
+        stream_->start([this](const float* const* in, float** out, size_t frames)
+                       { return processBlock(in, out, frames); });
+#endif
+        status_ = status;
     }
 
+#if defined(__APPLE__)
     int NativeAudio::callback(const void* input, void* output, unsigned long frames, const PaStreamCallbackTimeInfo*,
                               PaStreamCallbackFlags flags, void* data) noexcept
     {
@@ -230,36 +244,43 @@ namespace soundor::vst3host
             self.outputErrors_.fetch_add(1, std::memory_order_relaxed);
         auto* out = static_cast<float**>(output);
         const auto* in = static_cast<const float* const*>(input);
-        const size_t first = static_cast<size_t>(self.active_.firstOutput - 1);
+        return self.processBlock(in, out, frames) ? paContinue : paAbort;
+    }
+#endif
+
+    bool NativeAudio::processBlock(const float* const* in, float** out, size_t frames) noexcept
+    {
+        const size_t first = static_cast<size_t>(active_.firstOutput - 1);
         if (out)
-            for (size_t ch = 0; ch < self.outputCount_; ++ch)
+            for (size_t ch = 0; ch < outputCount_; ++ch)
                 if ((ch < first || ch > first + 1) && out[ch])
                     std::fill_n(out[ch], frames, 0.0F);
 
         bool processed = false;
         const bool ok = renderGuarded(
-            self.render_, { in, in ? self.inputCount_ : 0 }, static_cast<size_t>(self.active_.input - 1),
+            render_, { in, in ? inputCount_ : 0 }, static_cast<size_t>(active_.input - 1),
             { out ? out + first : nullptr, out ? 2U : 0U }, frames, 0UL, [] { return 0UL; },
             [&](InputChannels selected, std::span<float> left, std::span<float> right)
             {
-                const std::unique_lock lock(self.plugin_.processing(), std::try_to_lock);
-                if (! lock.owns_lock() || ! self.plugin_.active())
+                const std::unique_lock lock(plugin_.processing(), std::try_to_lock);
+                if (! lock.owns_lock() || ! plugin_.active())
                     return ProcessStatus::busy;
                 const std::array outputs { left.data(), right.data() };
-                return self.process_->process(selected, outputs, frames) ? ProcessStatus::ok : ProcessStatus::failed;
+                return process_->process(selected, outputs, frames) ? ProcessStatus::ok : ProcessStatus::failed;
             },
             processed);
         if (! ok)
         {
-            self.failed_.store(true);
-            return paAbort;
+            failed_.store(true);
+            return false;
         }
         if (processed)
-            self.blocks_.fetch_add(1, std::memory_order_relaxed);
+            blocks_.fetch_add(1, std::memory_order_relaxed);
         else
-            self.skipped_.fetch_add(1, std::memory_order_relaxed);
-        return paContinue;
+            skipped_.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
+
     void NativeAudio::poll()
     {
         try
@@ -293,8 +314,14 @@ namespace soundor::vst3host
                 return;
             const unsigned blocks = blocks_.load();
             const auto now = std::chrono::steady_clock::now();
-            if (failed_ || Pa_IsStreamActive(stream_) != 1)
+            if (failed_)
+                throw std::runtime_error("The plug-in stopped processing audio.");
+#if defined(__APPLE__)
+            if (Pa_IsStreamActive(stream_) != 1)
                 throw std::runtime_error("Stream stopped. Check the interface and try again.");
+#else
+            stream_->check();
+#endif
             if (blocks != lastBlocks_)
             {
                 lastBlocks_ = blocks;
@@ -423,8 +450,14 @@ namespace soundor::vst3host
             ImGui::Separator();
             ImGui::TextWrapped("%s", active_.driver.c_str());
             ImGui::TextUnformatted(status_.c_str());
+#if defined(__APPLE__)
             ImGui::Text("Buffer errors: %u in / %u out", inputErrors_.load(), outputErrors_.load());
             ImGui::Text("Audio load: %.0f%%", Pa_GetStreamCpuLoad(stream_) * 100);
+#else
+            ImGui::Text("Buffer errors: %u in / %u out", stream_->inputErrors.load(), stream_->outputErrors.load());
+            ImGui::Text("Audio load: %.0f%%", static_cast<double>(stream_->load.load()) * 100);
+            ImGui::TextUnformatted(stream_->realtime ? "Real-time scheduling" : "Normal scheduling");
+#endif
             ImGui::Text("Skipped blocks: %u", skipped_.load());
             ImGui::TextUnformatted("Input");
             ImGui::ProgressBar(monitor_.inputPeak.exchange(0), ImVec2(-1, 8), "");
@@ -433,7 +466,7 @@ namespace soundor::vst3host
         }
     }
 
-    // Run the same callback without initializing PortAudio or reading preferences.
+    // Exercise the live processing path without opening a device or reading preferences.
     void NativeAudio::check()
     {
         constexpr size_t frames = 64;
@@ -452,13 +485,20 @@ namespace soundor::vst3host
             layout_.configure(plugin_, setup, stereo);
             process_ = std::make_unique<LiveProcess>(plugin_);
             extra.fill(1);
+#if defined(__APPLE__)
             const auto flags = stereo ? paInputOverflow | paOutputUnderflow : paNoFlag;
-            if (callback(inputs.data(), outputs.data(), frames, nullptr, flags, this) != paContinue || extra[0] != 0)
+            const bool ok = callback(inputs.data(), outputs.data(), frames, nullptr, flags, this) == paContinue;
+#else
+            const bool ok = processBlock(inputs.data(), outputs.data(), frames);
+#endif
+            if (! ok || extra[0] != 0)
                 throw std::runtime_error("Offline routing check failed");
         }
-        if (inputErrors_ != 1 || outputErrors_ != 1 || skipped_ != 0)
+#if defined(__APPLE__)
+        if (inputErrors_ != 1 || outputErrors_ != 1)
             throw std::runtime_error("Incorrect callback error counts");
-        if (blocks_ != 3)
+#endif
+        if (blocks_ != 3 || skipped_ != 0)
             throw std::runtime_error("Plugin did not process the test blocks");
         std::printf("%s: checked mono and stereo input routing\n", backend);
     }
