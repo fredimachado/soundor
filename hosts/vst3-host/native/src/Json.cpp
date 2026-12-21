@@ -144,7 +144,10 @@ namespace soundor::vst3host
         class Parser
         {
         public:
-            explicit Parser(std::string_view text) : text_(text) {}
+            explicit Parser(std::string_view text, bool strictNumbers = false)
+                : text_(text), strictNumbers_(strictNumbers)
+            {
+            }
 
             Json document()
             {
@@ -390,8 +393,12 @@ namespace soundor::vst3host
                         ++pos_;
                     return pos_ - from;
                 };
-                if (digits() == 0)
+                const size_t intStart = pos_;
+                const size_t intCount = digits();
+                if (intCount == 0)
                     fail("invalid number");
+                if (strictNumbers_ && intCount > 1 && text_[intStart] == '0')
+                    fail("leading zero in number");
                 if (pos_ < text_.size() && text_[pos_] == '.')
                 {
                     ++pos_;
@@ -416,11 +423,17 @@ namespace soundor::vst3host
 
             std::string_view text_;
             size_t pos_ = 0;
+            bool strictNumbers_ = false;
         };
     } // namespace
 
     Json Json::parse(std::string_view text)
     {
-        return Parser(text).document();
+        return Parser(text, false).document();
+    }
+
+    Json Json::parseStrictNumbers(std::string_view text)
+    {
+        return Parser(text, true).document();
     }
 } // namespace soundor::vst3host

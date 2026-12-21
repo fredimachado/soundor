@@ -20,6 +20,11 @@
         #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
+#else
+    #include <fcntl.h>
+    #include <unistd.h>
+
+    #include <cerrno>
 #endif
 
 namespace soundor::vst3host
@@ -323,7 +328,7 @@ namespace soundor::vst3host
         Json parsed;
         try
         {
-            parsed = Json::parse(bytes);
+            parsed = Json::parseStrictNumbers(bytes);
         }
         catch (const std::exception& error)
         {
@@ -462,26 +467,66 @@ namespace soundor::vst3host
                                      + ')');
         guard.committed = true;
 #else
-        const uint64_t seq = tempCounter.fetch_add(1, std::memory_order_relaxed);
-        const auto tempPath = parent / (path.filename().string() + ".tmp." + std::to_string(seq));
+        const auto pid = static_cast<long long>(getpid());
+        int fd = -1;
+        std::filesystem::path tempPath;
+        for (int attempt = 0; attempt < 64; ++attempt)
         {
-            std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-            if (! out)
+            const uint64_t seq = tempCounter.fetch_add(1, std::memory_order_relaxed);
+            tempPath = parent / (path.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
+            fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd >= 0)
+                break;
+            if (errno != EEXIST)
+                throw std::runtime_error("could not create temporary settings file");
+        }
+        if (fd < 0)
+            throw std::runtime_error("could not allocate a unique temporary settings file");
+
+        struct PosixTempGuard
+        {
+            int fileFd = -1;
+            std::filesystem::path filePath;
+            bool committed = false;
+
+            void close() noexcept
             {
-                std::error_code ignore;
-                std::filesystem::remove(tempPath, ignore);
+                if (fileFd >= 0)
+                {
+                    ::close(fileFd);
+                    fileFd = -1;
+                }
+            }
+
+            ~PosixTempGuard() noexcept
+            {
+                close();
+                if (! committed && ! filePath.empty())
+                    ::unlink(filePath.c_str());
+            }
+        } guard { .fileFd = fd, .filePath = tempPath, .committed = false };
+
+        size_t totalWritten = 0;
+        while (totalWritten < payload.size())
+        {
+            const ssize_t n = ::write(guard.fileFd, payload.data() + totalWritten, payload.size() - totalWritten);
+            if (n <= 0)
+            {
+                if (n < 0 && errno == EINTR)
+                    continue;
                 throw std::runtime_error("failed writing temporary settings file");
             }
+            totalWritten += static_cast<size_t>(n);
         }
+        if (::fsync(guard.fileFd) != 0)
+            throw std::runtime_error("failed flushing temporary settings file");
+        guard.close();
+
         std::error_code ec;
-        std::filesystem::rename(tempPath, path, ec);
+        std::filesystem::rename(guard.filePath, path, ec);
         if (ec)
-        {
-            std::error_code ignore;
-            std::filesystem::remove(tempPath, ignore);
             throw std::runtime_error("failed replacing settings file: " + ec.message());
-        }
+        guard.committed = true;
 #endif
     }
 

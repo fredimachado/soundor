@@ -1,15 +1,18 @@
 // Hardware-free unit tests for ASIO argument parsing, device selection,
 // callback rendering, and lifecycle teardown.
 #include "AsioCore.h"
+#include "Json.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -448,12 +451,39 @@ namespace
         CHECK(throws<std::runtime_error>([&] { (void)outputSelectors(monoOut, 1); }));
     }
 
+    std::filesystem::path createPrivateTempDir()
+    {
+        const auto base = std::filesystem::temp_directory_path();
+        static std::atomic<uint64_t> counter { 0 };
+        std::random_device rd;
+        const uint64_t seed = (static_cast<uint64_t>(rd()) << 32U)
+                              ^ static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        for (int attempt = 0; attempt < 64; ++attempt)
+        {
+            const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+            const auto candidate = base
+                                   / ("soundor-asio-test-" + std::to_string(seed ^ (seq * 0x9E3779B97F4A7C15ULL)) + "-"
+                                      + std::to_string(attempt));
+#if defined(_WIN32)
+            if (CreateDirectoryW(candidate.c_str(), nullptr) != 0)
+                return candidate;
+            if (GetLastError() != ERROR_ALREADY_EXISTS)
+                throw std::runtime_error("failed to create private temp directory");
+#else
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec) && ! ec)
+                return candidate;
+            if (ec && ec != std::errc::file_exists)
+                throw std::runtime_error("failed to create private temp directory");
+#endif
+        }
+        throw std::runtime_error("exhausted private temp directory collision retries");
+    }
+
     void testSettingsFile()
     {
-        const auto root = std::filesystem::temp_directory_path() / "soundor-vst3-host-asio-settings-test";
+        const auto root = createPrivateTempDir();
         std::error_code ec;
-        std::filesystem::remove_all(root, ec);
-        std::filesystem::create_directories(root, ec);
         struct TempCleanup
         {
             std::filesystem::path dir;
@@ -536,6 +566,12 @@ namespace
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128.5})",
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":15})",
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":16385})",
+            R"({"version":1,"driver":"A","input":02,"firstOutput":1,"frames":128})",
+            R"({"version":01,"driver":"A","input":2,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":01,"frames":128})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":0128})",
+            R"({"version":1,"driver":"A","input":00,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A","input":-02,"firstOutput":1,"frames":128})",
             std::string(R"({"version":1,"driver":"bad)") + "\xFF\xFE" + R"(","input":2,"firstOutput":1,"frames":128})",
             std::string(R"({"version":1,"driver":")") + std::string(17000, 'a')
                 + R"(","input":2,"firstOutput":1,"frames":128})",
@@ -545,6 +581,63 @@ namespace
             writeRaw(badFile, payload);
             const Saved res = readSettings(badFile);
             CHECK(std::holds_alternative<Invalid>(res));
+        }
+
+        // Non-settings JSON protocol parser keeps existing permissive behavior unchanged.
+        {
+            const Json permissive = Json::parse(R"({"n":02})");
+            CHECK(permissive.isObject());
+            const Json* n = permissive.find("n");
+            CHECK(n != nullptr && n->isNumber() && n->asNumber() == 2.0);
+        }
+
+        // Concurrent private temp directories never collide or delete each other's files.
+        {
+            std::atomic<int> concurrentFailures { 0 };
+            auto worker = [&](int workerId)
+            {
+                try
+                {
+                    const auto privateDir = createPrivateTempDir();
+                    struct Guard
+                    {
+                        std::filesystem::path dir;
+                        ~Guard() noexcept
+                        {
+                            try
+                            {
+                                std::error_code ignore;
+                                std::filesystem::remove_all(dir, ignore);
+                            }
+                            catch (...)
+                            {
+                                std::fprintf(stderr, "soundor_vst3_host_asio_test: worker cleanup failed\n");
+                            }
+                        }
+                    } guard { .dir = privateDir };
+                    const auto p = privateDir / "asio-v1.json";
+                    const AudioSettings cfg {
+                        .driver = "Concurrent ASIO " + std::to_string(workerId),
+                        .input = 1 + (workerId % 2),
+                        .firstOutput = 1,
+                        .frames = 128,
+                    };
+                    saveSettings(p, cfg);
+                    const Saved loaded = readSettings(p);
+                    const auto* s = std::get_if<AudioSettings>(&loaded);
+                    if (s == nullptr || ! (*s == cfg))
+                        concurrentFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+                catch (...)
+                {
+                    concurrentFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+            };
+            std::thread t1(worker, 1);
+            std::thread t2(worker, 2);
+            t1.join();
+            t2.join();
+            CHECK(concurrentFailures.load(std::memory_order_relaxed) == 0);
         }
 
         // Directory at settings path is rejected as Invalid

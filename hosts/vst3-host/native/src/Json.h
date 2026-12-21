@@ -66,6 +66,9 @@ namespace soundor::vst3host
 
         std::string dump() const;
         static Json parse(std::string_view text);
+        /** Parses JSON while enforcing RFC 8259 strict number syntax (no
+            leading zeros such as 02 or -01). */
+        static Json parseStrictNumbers(std::string_view text);
 
     private:
         void dumpTo(std::string& out) const;
