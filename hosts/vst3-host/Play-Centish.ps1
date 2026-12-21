@@ -21,6 +21,7 @@ param(
     [Alias('Channel')]
     [int]$InputChannel,
     [int]$Frames,
+    [switch]$NoToolbar,
     [switch]$List
 )
 
@@ -61,6 +62,10 @@ if ($PSBoundParameters.ContainsKey('InputChannel')) {
 if ($PSBoundParameters.ContainsKey('Frames')) {
     $hostArgs.Add('--frames')
     $hostArgs.Add([string]$Frames)
+}
+
+if ($NoToolbar) {
+    $hostArgs.Add('--no-toolbar')
 }
 
 & $HostExe @hostArgs

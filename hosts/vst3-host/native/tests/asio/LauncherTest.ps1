@@ -108,6 +108,9 @@ exit ([int]$env:SOUNDOR_STUB_EXIT)
     Assert-Args -CaseName 'input-only' -Expected @('--asio-settings', $fakeBundle, '--input', '1') -ExpectedExit 0 `
         -LauncherArgs @('-HostExe', $stubPath, '-Plugin', $fakeBundle, '-InputChannel', '1')
 
+    Assert-Args -CaseName 'bare-editor' -Expected @('--asio-settings', $fakeBundle, '--no-toolbar') -ExpectedExit 0 `
+        -LauncherArgs @('-HostExe', $stubPath, '-Plugin', $fakeBundle, '-NoToolbar')
+
     Assert-Args -CaseName 'frames-only' -Expected @('--asio-settings', $fakeBundle, '--frames', '64') -ExpectedExit 0 `
         -LauncherArgs @('-HostExe', $stubPath, '-Plugin', $fakeBundle, '-Frames', '64')
 

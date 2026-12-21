@@ -90,9 +90,27 @@ Direct CLI invocations:
 
 ```powershell
 .\build\asio\bin\soundor-vst3-host.exe --asio-list
-.\build\asio\bin\soundor-vst3-host.exe --asio-settings 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' [--driver 'AXE IO ASIO'] [--input 2] [--frames 128]
-.\build\asio\bin\soundor-vst3-host.exe --asio 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' 'AXE IO ASIO' 2 128
+.\build\asio\bin\soundor-vst3-host.exe --asio-settings 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' [--driver 'AXE IO ASIO'] [--input 2] [--frames 128] [--no-toolbar]
+.\build\asio\bin\soundor-vst3-host.exe --asio 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' 'AXE IO ASIO' 2 128 [--no-toolbar]
 ```
+
+### Standalone toolbar
+
+The Windows ASIO editor shows a toolbar by default. Add `--no-toolbar` to
+either playback command or use `-NoToolbar` with the launcher for a bare
+editor. The choice applies to that launch only. Audio Settings remains
+available from the window menu in both modes.
+
+- **Playing** shows the actual driver buffer size in frames and the sum of
+  reported input and output latency in milliseconds. `N/A` means a driver
+  value is missing. Plugin latency is separate in **Audio Settings**.
+- **IN** shows the selected input peak. **OUT** shows the higher of the two
+  outputs after monitor gain. Each segment represents 3 dB. The red indicator
+  holds for about one second after a peak reaches full scale.
+- **Volume** starts at 55% and ranges from silence to unity gain. **Mute**
+  silences the output while processing and input metering continue. Unmuting
+  ramps back to the selected level. These host controls survive audio settings
+  changes and reset on relaunch. They leave plugin parameters and presets alone.
 
 ### Audio settings and recovery
 

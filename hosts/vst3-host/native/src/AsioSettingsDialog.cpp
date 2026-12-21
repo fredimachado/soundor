@@ -25,7 +25,6 @@ namespace soundor::vst3host
 {
     namespace
     {
-        constexpr UINT kSysMenuAudioSettingsId = 0x1000U;
         constexpr UINT_PTR kEditorSubclassId = 0x53415349U; // 'SASI'
         constexpr UINT kMsgRefreshDialog = WM_APP + 0x21U;
 

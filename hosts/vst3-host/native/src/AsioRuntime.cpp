@@ -2,6 +2,7 @@
 // and the existing VST3 Plugin + Windows EditorWindow (no Node protocol or SDL).
 #include "AsioCore.h"
 #include "AsioSettingsDialog.h"
+#include "AsioToolbar.h"
 #include "EditorWindow.h"
 #include "EventLoop.h"
 #include "LiveProcess.h"
@@ -294,10 +295,11 @@ namespace soundor::vst3host
             std::string bundlePath;
             std::filesystem::path settingsPath;
             std::unique_ptr<EventLoop> loop;
+            std::unique_ptr<AsioSessionController> controller;
+            std::optional<AsioMonitor> monitor;
             std::unique_ptr<Plugin> plugin;
             std::optional<PluginSession> session;
             std::unique_ptr<AsioCallbackState> state;
-            std::unique_ptr<AsioSessionController> controller;
             std::atomic<bool> queuedAlive { true };
 
             PaStream* stream = nullptr;
@@ -427,6 +429,7 @@ namespace soundor::vst3host
                     state = std::make_unique<AsioCallbackState>();
                     state->expectedGeneration = attempt.startGeneration;
                     state->requestedFrames = static_cast<size_t>(settings.frames);
+                    state->renderState.monitor = monitor ? &*monitor : nullptr;
                     state->renderState.capacity = static_cast<size_t>(settings.frames);
                     state->renderState.gain = 0.0F;
                     state->inputChannelCount = static_cast<size_t>(selected.inputChannelCount);
@@ -541,10 +544,11 @@ namespace soundor::vst3host
                                                                 EditorWindow::Callbacks windowCallbacks,
                                                                 std::string& winError)
                                 {
-                                    auto window = EditorWindow::create(*loop, title, width, height,
-                                                                       std::move(windowCallbacks), winError);
+                                    auto window =
+                                        createAsioEditor(*loop, title, width, height, std::move(windowCallbacks),
+                                                         winError, monitor ? &*monitor : nullptr, *controller);
                                     if (window)
-                                        editorHwnd = static_cast<HWND>(window->parentHandle());
+                                        editorHwnd = GetAncestor(static_cast<HWND>(window->parentHandle()), GA_ROOT);
                                     return window;
                                 };
 
@@ -974,12 +978,14 @@ namespace soundor::vst3host
         }
 
         int runAsioSession(const std::string& bundle, const AudioSettings& initial, bool persistConfirmed,
-                           std::optional<std::string> initialInvalidError)
+                           std::optional<std::string> initialInvalidError, bool toolbar)
         {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             ensureCpuRendererIfUnset();
 
             auto player = std::make_unique<AsioPlayer>();
+            if (toolbar)
+                player->monitor.emplace();
             player->bundlePath = bundle;
             player->settingsPath = defaultAsioSettingsPath();
             player->lastRequestedSettings = initial;
@@ -1051,7 +1057,7 @@ namespace soundor::vst3host
                 .firstOutput = 1,
                 .frames = play->frames,
             };
-            return runAsioSession(play->bundle, initial, false, std::nullopt);
+            return runAsioSession(play->bundle, initial, false, std::nullopt, play->toolbar);
         }
         const auto& restore = std::get<Restore>(request);
         const std::filesystem::path path = defaultAsioSettingsPath();
@@ -1060,6 +1066,6 @@ namespace soundor::vst3host
         std::optional<std::string> invalidError;
         if (const auto* inv = std::get_if<Invalid>(&saved))
             invalidError = inv->error;
-        return runAsioSession(restore.bundle, initial, true, std::move(invalidError));
+        return runAsioSession(restore.bundle, initial, true, std::move(invalidError), restore.toolbar);
     }
 } // namespace soundor::vst3host

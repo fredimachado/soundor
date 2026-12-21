@@ -20,7 +20,11 @@ add_executable(soundor_vst3_host_asio_test
 target_include_directories(soundor_vst3_host_asio_test PRIVATE ../src)
 target_link_libraries(soundor_vst3_host_asio_test PRIVATE Threads::Threads)
 if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
+  target_sources(soundor_vst3_host_asio_test PRIVATE
+    ../src/AsioToolbar.cpp ../src/EditorWindowWindows.cpp ../src/EventLoopWindows.cpp)
+  target_link_libraries(soundor_vst3_host_asio_test PRIVATE comctl32 user32 gdi32)
   target_compile_definitions(soundor_vst3_host_asio_test PRIVATE
+    SOUNDOR_VST3_HOST_HAS_ASIO=1 UNICODE _UNICODE NOMINMAX
     SOUNDOR_PATCHED_PA_ASIO_FILE="${SOUNDOR_PATCHED_PA_ASIO_FILE}"
     SOUNDOR_UPSTREAM_PA_ASIO_FILE="${SOUNDOR_UPSTREAM_PA_ASIO_FILE}")
 endif()

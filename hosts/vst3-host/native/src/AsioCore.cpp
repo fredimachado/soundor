@@ -139,14 +139,15 @@ namespace soundor::vst3host
 
         if (args[0] == "--asio")
         {
-            if (args.size() != 5)
-                throw std::invalid_argument("usage: --asio <bundle> <driver> <input> <frames>");
+            if (args.size() != 5 && (args.size() != 6 || args.back() != "--no-toolbar"))
+                throw std::invalid_argument("usage: --asio <bundle> <driver> <input> <frames> [--no-toolbar]");
             if (args[1].empty())
                 throw std::invalid_argument("bundle path must not be empty");
             if (args[2].empty())
                 throw std::invalid_argument("ASIO driver name must not be empty");
 
             Play play;
+            play.toolbar = args.size() == 5;
             play.bundle = std::string(args[1]);
             play.driver = std::string(args[2]);
             play.input = parseStrictPositiveInt(args[3], "input", minAsioInput, maxAsioInput);
@@ -158,16 +159,23 @@ namespace soundor::vst3host
         {
             if (args.size() < 2 || args[1].empty())
                 throw std::invalid_argument(
-                    "usage: --asio-settings <bundle> [--driver <name>] [--input <n>] [--frames <n>]");
+                    "usage: --asio-settings <bundle> [--driver <name>] [--input <n>] [--frames <n>] [--no-toolbar]");
 
             Restore restore;
             restore.bundle = std::string(args[1]);
-            for (size_t i = 2; i < args.size(); i += 2)
+            for (size_t i = 2; i < args.size();)
             {
-                const std::string_view flag = args[i];
-                if (i + 1 >= args.size())
+                const std::string_view flag = args[i++];
+                if (flag == "--no-toolbar")
+                {
+                    if (! restore.toolbar)
+                        throw std::invalid_argument("duplicate flag --no-toolbar");
+                    restore.toolbar = false;
+                    continue;
+                }
+                if (i >= args.size())
                     throw std::invalid_argument("missing value for " + std::string(flag));
-                const std::string_view value = args[i + 1];
+                const std::string_view value = args[i++];
 
                 if (flag == "--driver")
                 {

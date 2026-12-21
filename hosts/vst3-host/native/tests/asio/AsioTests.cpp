@@ -32,6 +32,13 @@
     #include <windows.h>
 #endif
 
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+    #include "AsioSettingsDialog.h"
+    #include "AsioToolbar.h"
+
+    #include <commctrl.h>
+#endif
+
 using namespace soundor::vst3host;
 
 namespace
@@ -73,6 +80,16 @@ namespace
 
     void testParseAsio()
     {
+        const std::array<std::string_view, 6> bare { "--asio", "fx.vst3", "device", "1", "64", "--no-toolbar" };
+        CHECK(! std::get<Play>(parseAsio(bare)).toolbar);
+        const std::array<std::string_view, 5> restoreArgs { "--asio-settings", "fx.vst3", "--no-toolbar", "--frames",
+                                                            "64" };
+        const auto hidden = std::get<Restore>(parseAsio(restoreArgs));
+        CHECK(! hidden.toolbar && hidden.frames == 64);
+        const std::array<std::string_view, 4> duplicate { "--asio-settings", "fx.vst3", "--no-toolbar",
+                                                          "--no-toolbar" };
+        CHECK(throws<std::invalid_argument>([&] { (void)parseAsio(duplicate); }));
+
         // Valid --asio-list
         {
             const std::array<std::string_view, 1> args { "--asio-list" };
@@ -92,6 +109,7 @@ namespace
                 CHECK(play->driver == "AXE IO ASIO");
                 CHECK(play->input == 2);
                 CHECK(play->frames == 128);
+                CHECK(play->toolbar);
             }
         }
 
@@ -281,6 +299,7 @@ namespace
                 CHECK(! restore->driver.has_value());
                 CHECK(! restore->input.has_value());
                 CHECK(! restore->frames.has_value());
+                CHECK(restore->toolbar);
             }
         }
 
@@ -1546,6 +1565,123 @@ namespace
             return hooks;
         }
     };
+
+    void testMonitor()
+    {
+        AsioMonitor monitor;
+        Render state { .capacity = 512, .gain = asioMonitorTargetGain, .monitor = &monitor };
+        std::array<float, 512> in {}, left {}, right {};
+        std::array<const float*, 1> inputs { in.data() };
+        std::array<float*, 2> outputs { left.data(), right.data() };
+        unsigned long generation = 1;
+        bool processed = false;
+        const auto run = [&](float level, bool invalidate = false)
+        {
+            processed = false;
+            CHECK(renderGuarded(
+                state, inputs, 0, outputs, in.size(), 1UL, [&] { return generation; },
+                [&](std::span<const float>, std::span<float> l, std::span<float> r)
+                {
+                    if (invalidate)
+                        ++generation;
+                    std::ranges::fill(l, 0.0F);
+                    std::ranges::fill(r, -level);
+                    return ProcessStatus::ok;
+                },
+                processed));
+        };
+        in[1] = 1.2F;
+        in[2] = std::numeric_limits<float>::quiet_NaN();
+        run(0.5F);
+        CHECK(processed && approx(right.back(), -0.275F));
+        in[1] = 0.25F;
+        run(0.25F);
+        CHECK(approx(monitor.inputPeak.exchange(0), 1.2F));
+        CHECK(approx(monitor.outputPeak.exchange(0), 0.275F));
+
+        monitor.muted.store(true);
+        monitor.volume.store(80);
+        run(1.0F);
+        CHECK(processed && state.gain == 0.0F);
+        CHECK(std::ranges::all_of(right, [](float f) { return f == 0; }));
+        CHECK(approx(monitor.inputPeak.exchange(0), 0.25F));
+        CHECK(monitor.outputPeak.exchange(0) == 0);
+        monitor.muted.store(false);
+        run(1.0F);
+        CHECK(right.front() < 0 && right.front() > -0.01F);
+        CHECK(approx(right.back(), -0.8F));
+        run(2.0F);
+        CHECK(monitor.outputPeak.exchange(0) == 1.0F);
+        monitor.volume.store(0);
+        run(1.0F);
+        CHECK(right.front() < -0.7F && right.back() == 0);
+        monitor.outputPeak.store(0);
+        monitor.inputPeak.store(0);
+        monitor.volume.store(100);
+        run(1.0F, true);
+        CHECK(! processed && monitor.inputPeak.load() == 0 && monitor.outputPeak.load() == 0);
+    }
+
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+    void testToolbar()
+    {
+        FakeAsioEnv env;
+        AsioSessionController controller(env.makeHooks());
+        AsioMonitor monitor;
+        auto loop = EventLoop::create(false);
+        std::string error;
+        auto bare = createAsioEditor(*loop, "Bare", 480, 240, {}, error, nullptr, controller);
+        CHECK(bare != nullptr);
+        if (! bare)
+            return;
+        CHECK(GetParent(static_cast<HWND>(bare->parentHandle())) == nullptr);
+        CHECK((bare->windowSize() == std::pair { 480, 240 }));
+        bare.reset();
+
+        auto editor = createAsioEditor(*loop, "Toolbar", 480, 240, {}, error, &monitor, controller);
+        CHECK(editor != nullptr);
+        if (! editor)
+            return;
+        const auto view = static_cast<HWND>(editor->parentHandle());
+        const auto owner = GetParent(view);
+        const auto bar = FindWindowExW(owner, nullptr, L"SoundorAsioToolbar", nullptr);
+        CHECK(bar != nullptr);
+        if (! bar)
+            return;
+        editor->setResizable(false);
+        for (const int width : { 240, 480, 1024 })
+        {
+            editor->setContentSize(width, 240);
+            CHECK((editor->windowSize() == std::pair { width, 240 }));
+            RECT strip {}, content {};
+            GetWindowRect(bar, &strip);
+            GetWindowRect(view, &content);
+            CHECK(strip.bottom == content.top);
+            CHECK(content.left >= strip.left && content.right <= strip.right);
+        }
+
+        const auto mute = FindWindowExW(bar, nullptr, L"BUTTON", L"Mute");
+        const auto slider = FindWindowExW(bar, nullptr, TRACKBAR_CLASSW, nullptr);
+        const auto settings = FindWindowExW(bar, nullptr, L"BUTTON", L"Audio Settings");
+        CHECK(mute && slider && settings);
+        SendMessageW(mute, BM_CLICK, 0, 0);
+        CHECK(monitor.muted.load());
+        SendMessageW(slider, TBM_SETPOS, TRUE, 32);
+        SendMessageW(bar, WM_HSCROLL, 0, reinterpret_cast<LPARAM>(slider));
+        CHECK(monitor.volume.load() == 32 && monitor.muted.load());
+        SendMessageW(mute, BM_CLICK, 0, 0);
+        CHECK(! monitor.muted.load());
+        SendMessageW(settings, BM_CLICK, 0, 0);
+        MSG message {};
+        CHECK(PeekMessageW(&message, owner, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE));
+        CHECK(message.wParam == kSysMenuAudioSettingsId);
+        monitor.inputPeak.store(1.0F);
+        SendMessageW(bar, WM_TIMER, 1, 0);
+        CHECK(monitor.inputPeak.load() == 0);
+        editor.reset();
+        CHECK(! IsWindow(bar) && ! IsWindow(view) && ! IsWindow(owner));
+    }
+#endif
 
     void testSessionShutdown()
     {
@@ -3208,6 +3344,10 @@ int main()
         testOutputSelectors();
         testSettingsFile();
         testRender();
+        testMonitor();
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+        testToolbar();
+#endif
         testSessionShutdown();
         testRestart();
         testRecovery();

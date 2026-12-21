@@ -39,6 +39,7 @@ namespace soundor::vst3host
         std::string driver;
         int input = 0;
         int frames = 0;
+        bool toolbar = true;
     };
 
     struct List
@@ -51,6 +52,7 @@ namespace soundor::vst3host
         std::optional<std::string> driver;
         std::optional<int> input;
         std::optional<int> frames;
+        bool toolbar = true;
     };
 
     using Request = std::variant<List, Play, Restore>;
@@ -106,18 +108,41 @@ namespace soundor::vst3host
         failed,
     };
 
+    inline constexpr int defaultMonitorPercent = 55;
+
+    // One writer (the callback) and one reader (the toolbar). Controls live
+    // across stream changes. They are independent of the shutdown mute.
+    struct AsioMonitor
+    {
+        static_assert(std::atomic<float>::is_always_lock_free && std::atomic<int>::is_always_lock_free
+                      && std::atomic<bool>::is_always_lock_free);
+        std::atomic<int> volume { defaultMonitorPercent };
+        std::atomic<bool> muted { false };
+        std::atomic<float> inputPeak { 0 };
+        std::atomic<float> outputPeak { 0 };
+
+        static void publish(std::atomic<float>& peak, float sample) noexcept
+        {
+            // Only the UI can change the peak between load and store, and
+            // only to consume it and reset it to zero.
+            if (sample > peak.load(std::memory_order_relaxed))
+                peak.store(sample, std::memory_order_relaxed);
+        }
+    };
+
     struct Render
     {
         size_t capacity = 0;
         float gain {};
+        AsioMonitor* monitor = nullptr;
     };
 
-    inline constexpr float asioMonitorTargetGain = 0.55F;
+    inline constexpr float asioMonitorTargetGain = defaultMonitorPercent / 100.0F;
     inline constexpr float asioMonitorGainStep = 1.0F / 480.0F;
 
     /** Real-time-safe audio callback render helper. Clears every valid output
         first, validates pointers and frame count, runs `process` on the
-        selected mono input, applies the 0 -> 0.55 gain ramp and finite clamp,
+        selected mono input, applies monitor gain and a finite clamp,
         and catches all exceptions. Returns false on fatal error (invalid
         buffers, oversized block, process failure, or exception). */
     template <class Process>
@@ -170,9 +195,19 @@ namespace soundor::vst3host
             return false;
         }
 
+        // Monitor mute must not suspend the processor or stall the watchdog.
+        if (state.monitor && state.monitor->muted.load(std::memory_order_relaxed))
+        {
+            clearAllOutputs();
+            state.gain = 0.0F;
+            return true;
+        }
+        const float target = state.monitor
+                                 ? static_cast<float>(state.monitor->volume.load(std::memory_order_relaxed)) / 100.0F
+                                 : asioMonitorTargetGain;
         for (size_t frame = 0; frame < frames; ++frame)
         {
-            state.gain += std::clamp(asioMonitorTargetGain - state.gain, -asioMonitorGainStep, asioMonitorGainStep);
+            state.gain += std::clamp(target - state.gain, -asioMonitorGainStep, asioMonitorGainStep);
             for (size_t ch = 0; ch < 2; ++ch)
             {
                 const float raw = outputs[ch][frame];
@@ -230,6 +265,20 @@ namespace soundor::vst3host
             return true;
         }
 
+        if (innerProcessed && state.monitor)
+        {
+            float inputPeak = 0;
+            float outputPeak = 0;
+            for (size_t i = 0; i < frames; ++i)
+            {
+                const float sample = inputs[input][i];
+                if (std::isfinite(sample))
+                    inputPeak = std::max(inputPeak, std::abs(sample));
+                outputPeak = std::max(outputPeak, std::max(std::abs(outputs[0][i]), std::abs(outputs[1][i])));
+            }
+            AsioMonitor::publish(state.monitor->inputPeak, inputPeak);
+            AsioMonitor::publish(state.monitor->outputPeak, outputPeak);
+        }
         processedOk = innerProcessed;
         return true;
     }

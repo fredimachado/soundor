@@ -16,6 +16,8 @@
 
 namespace soundor::vst3host
 {
+    inline constexpr UINT kSysMenuAudioSettingsId = 0x1000U;
+
     /** Opens the native modal Audio Settings dialog (one instance at a time).
         When owner is nullptr, runs in ownerless recovery mode before the first
         editor window exists and closes automatically once playback confirms. */

@@ -130,9 +130,9 @@ int main(int argc, char** argv)
             std::fprintf(stderr,
                          "soundor-vst3-host: %s\n"
                          "usage: soundor-vst3-host --asio-list\n"
-                         "       soundor-vst3-host --asio <bundle> <driver> <input> <frames>\n"
+                         "       soundor-vst3-host --asio <bundle> <driver> <input> <frames> [--no-toolbar]\n"
                          "       soundor-vst3-host --asio-settings <bundle> [--driver <name>] [--input <n>] "
-                         "[--frames <n>]\n",
+                         "[--frames <n>] [--no-toolbar]\n",
                          error.what());
             return 64;
         }
