@@ -521,14 +521,6 @@ namespace soundor::vst3host
             AppendMenuW(sysMenu, MF_STRING, kSysMenuAudioSettingsId, L"Audio Settings...\tAlt+Space");
         }
 
-        const std::wstring currentTitle = getWindowTextWide(editorHwnd);
-        constexpr std::wstring_view kHint = L" (Alt+Space: Audio Settings)";
-        if (currentTitle.find(kHint) == std::wstring::npos)
-        {
-            const std::wstring updated = currentTitle + std::wstring(kHint);
-            SetWindowTextW(editorHwnd, updated.c_str());
-        }
-
         gEditorOpenSettingsCallback = std::move(onOpenSettings);
         if (SetWindowSubclass(editorHwnd, &editorMenuSubclassProc, kEditorSubclassId, 0) == FALSE)
             gEditorOpenSettingsCallback = nullptr;

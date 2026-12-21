@@ -1640,7 +1640,7 @@ namespace
         AsioMonitor monitor;
         auto loop = EventLoop::create(false);
         std::string error;
-        auto bare = createAsioEditor(*loop, "Bare", 480, 240, {}, error, nullptr, controller);
+        auto bare = createAsioEditor(*loop, "Effect 1.2.3", 480, 240, {}, error, nullptr, controller);
         CHECK(bare != nullptr);
         if (! bare)
             return;
@@ -1650,6 +1650,9 @@ namespace
         CHECK(GetPropW(window, property) == nullptr);
         int requests = 0;
         attachAsioSettingsMenu(window, [&requests] { ++requests; });
+        std::array<wchar_t, 128> title {};
+        GetWindowTextW(window, title.data(), static_cast<int>(title.size()));
+        CHECK(std::wstring_view(title.data()) == L"Effect 1.2.3");
         const auto command = reinterpret_cast<WPARAM>(GetPropW(window, property));
         CHECK(command == kSysMenuAudioSettingsId);
         SendMessageW(window, WM_SYSCOMMAND, command, 0);

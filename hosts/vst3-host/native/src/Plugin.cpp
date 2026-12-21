@@ -1589,8 +1589,10 @@ namespace soundor::vst3host
         };
 
         std::string error;
-        auto window =
-            callbacks_.createWindow(class_.name(), rect.getWidth(), rect.getHeight(), std::move(callbacks), error);
+        auto title = class_.name();
+        if (callbacks_.standalone && ! class_.version().empty())
+            title += " " + class_.version();
+        auto window = callbacks_.createWindow(title, rect.getWidth(), rect.getHeight(), std::move(callbacks), error);
         if (window == nullptr)
             throw Failure("no-display", error);
         if (view->isPlatformTypeSupported(window->platformType()) != kResultTrue)

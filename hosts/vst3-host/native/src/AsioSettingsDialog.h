@@ -31,7 +31,7 @@ namespace soundor::vst3host
     void closeActiveSettingsDialog();
 
     /** Attaches "Audio Settings...\tAlt+Space" to the editor window's system
-        menu via an ASIO-only window subclass and appends a title hint. */
+        menu via an ASIO-only window subclass. */
     void attachAsioSettingsMenu(HWND editorHwnd, std::function<void()> onOpenSettings);
 
     /** Detaches the ASIO settings system-menu subclass if still attached. */
