@@ -9,6 +9,7 @@ import {
 } from 'soundor:host';
 import { probe, load } from 'soundor:native';
 import { parameters } from 'soundor:parameters';
+import { openAudioSettings } from 'soundor:standalone';
 import { state } from 'soundor:state';
 import { storage } from 'soundor:storage';
 import {
@@ -54,6 +55,7 @@ test('normal imports dispatch to the active runtime', async () => {
   subscribe(onHost);
   getTestRuntime().setHost({ hostName: 'Test DAW' });
   expect(snapshot().hostName).toBe('Test DAW');
+  expect(openAudioSettings).toBeUndefined();
   expect(onHost).toHaveBeenCalledTimes(1);
   await storage.set('preset', { value: 3 });
   await clipboard.writeText('copy');

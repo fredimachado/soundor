@@ -77,6 +77,7 @@ describe('startPlayground', () => {
       'soundor:native',
       'soundor:parameters',
       'soundor:presets',
+      'soundor:standalone',
       'soundor:state',
       'soundor:storage',
       'soundor:ui',

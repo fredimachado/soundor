@@ -2,6 +2,9 @@
 // callback rendering, and lifecycle teardown.
 #include "AsioCore.h"
 #include "AsioPublication.h"
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+    #include "AsioSettingsDialog.h"
+#endif
 #include "Json.h"
 #include "SessionStorage.h"
 
@@ -1641,7 +1644,18 @@ namespace
         CHECK(bare != nullptr);
         if (! bare)
             return;
-        CHECK(GetParent(static_cast<HWND>(bare->parentHandle())) == nullptr);
+        const auto window = static_cast<HWND>(bare->parentHandle());
+        CHECK(GetParent(window) == nullptr);
+        constexpr auto property = L"Soundor.AudioSettingsCommand.v1";
+        CHECK(GetPropW(window, property) == nullptr);
+        int requests = 0;
+        attachAsioSettingsMenu(window, [&requests] { ++requests; });
+        const auto command = reinterpret_cast<WPARAM>(GetPropW(window, property));
+        CHECK(command == kSysMenuAudioSettingsId);
+        SendMessageW(window, WM_SYSCOMMAND, command, 0);
+        CHECK(requests == 1);
+        detachAsioSettingsMenu(window);
+        CHECK(GetPropW(window, property) == nullptr);
         CHECK((bare->windowSize() == std::pair { 480, 240 }));
         bare.reset();
 

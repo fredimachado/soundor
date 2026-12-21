@@ -130,6 +130,22 @@ namespace soundor::vst3
 
             [[nodiscard]] void* view() const noexcept override { return window; }
 
+            [[nodiscard]] std::function<bool()> audioSettings() const override
+            {
+                // The standalone host owns the command and clears it on detach.
+                // Post to the host so the modal dialog never reenters JavaScript.
+                static constexpr auto property = L"Soundor.AudioSettingsCommand.v1";
+                const auto owner = GetAncestor(window, GA_ROOT);
+                const auto command = GetPropW(owner, property);
+                if (command == nullptr)
+                    return {};
+                return [owner, command]
+                {
+                    return GetPropW(owner, property) == command
+                           && PostMessageW(owner, WM_SYSCOMMAND, reinterpret_cast<WPARAM>(command), 0) != FALSE;
+                };
+            }
+
             void resize(int width, int height) override
             {
                 SetWindowPos(window, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);

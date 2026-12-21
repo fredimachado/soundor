@@ -38,6 +38,12 @@ namespace soundor::vst3host
                     description.style = CS_HREDRAW | CS_VREDRAW;
                     description.lpfnWndProc = &WindowsEditorWindow::windowProc;
                     description.hInstance = GetModuleHandleW(nullptr);
+#if defined(SOUNDOR_STANDALONE_ICON)
+                    description.hIcon = LoadIconW(description.hInstance, MAKEINTRESOURCEW(1));
+                    description.hIconSm = static_cast<HICON>(LoadImageW(description.hInstance, MAKEINTRESOURCEW(1),
+                                                                        IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                                                        GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+#endif
                     description.hCursor = LoadCursorW(nullptr, IDC_ARROW);
                     description.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
                     description.lpszClassName = L"SoundorVst3HostEditor";

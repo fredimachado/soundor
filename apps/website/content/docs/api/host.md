@@ -36,6 +36,38 @@ await openURL('https://example.com/manual');
 `subscribe` exports. In React, [`useHostState()`](/docs/hooks/use-host-state)
 reads them.
 
+## Standalone audio settings
+
+A plugin can offer the Windows standalone player's Audio Settings dialog
+inside its own editor, even when the host toolbar is hidden. Render the
+control only when the host supplies the action.
+
+```tsx
+import { Pressable, Text } from '@soundor/react';
+import { openAudioSettings } from 'soundor:standalone';
+
+export function AudioSettingsButton() {
+  if (!openAudioSettings) return null;
+
+  return (
+    <Pressable onPress={openAudioSettings}>
+      <Text>Audio Settings</Text>
+    </Pressable>
+  );
+}
+```
+
+`openAudioSettings` is `undefined` in a DAW, web preview, or test runtime.
+In the standalone player it returns `true` if the request was queued. The
+dialog opens asynchronously. The return value does not report whether the
+user changed any settings.
+
+`getHostState().hostName` reports `Soundor Standalone` in the ASIO player.
+Use the action itself to decide whether to show the control. The VST3 needs
+a runtime with the `soundor:standalone` module. Rebuild older plugins with
+that runtime before importing it. Packaging an existing bundle leaves its
+editor code unchanged.
+
 ## openURL
 
 ```ts

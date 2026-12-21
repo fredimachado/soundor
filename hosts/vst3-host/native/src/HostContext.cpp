@@ -127,7 +127,7 @@ namespace soundor::vst3host
 
     tresult PLUGIN_API HostApplication::getName(Vst::String128 name)
     {
-        UString(name, 128).fromAscii("Soundor VST3 Host");
+        UString(name, 128).fromAscii(standalone_ ? "Soundor Standalone" : "Soundor VST3 Host");
         return kResultOk;
     }
 

@@ -62,6 +62,37 @@ Gain without an audio device. It checks short blocks, silent sidechain input,
 editor changes and ordinary C++ heap operations on the host processing thread.
 It cannot detect allocations inside a plugin DLL, the driver or other allocators.
 
+### Package a portable Windows app
+
+From `hosts/vst3-host` in a Soundor checkout with the native build prerequisites
+above, pass a trusted release VST3 bundle and an optional Windows icon.
+
+```powershell
+pnpm standalone "D:\plugins\My Effect.vst3" "D:\art\My Effect.ico"
+```
+
+The command builds a Windows x64 GUI player, embeds the icon, and stages the
+player, the bundle with its resources, and dependency notices in a fresh
+directory under `build/standalone/packages`. It loads the staged plugin offline
+as a mono-in, stereo-out effect before writing the ZIP. This executes plugin
+code. Packaging does not rebuild the plugin or install a driver.
+
+Extract the whole ZIP and double-click `My Effect.exe`. The player finds
+`My Effect.vst3` beside itself, independent of the working directory. No Node.js
+or developer tools are needed to launch it. Install the interface's ASIO driver.
+The player reads `%LOCALAPPDATA%\Soundor\<app name>\asio-v1.json` and opens
+Audio Settings if it needs a selection. Session recall and editor scaling
+use the plugin class ID. Moving the folder preserves these preferences.
+
+- `--no-toolbar` hides the host strip. Audio Settings remains in the window's
+  system menu and is available to compatible plugin UIs.
+- `--check` checks loading without showing the editor or starting audio.
+  Exit code zero means the expected bus layout was activated.
+
+The ZIP is an unsigned local test build. Before publication, test on a clean
+Windows machine, check the plugin's dependencies and notices, and address the
+[ASIO licensing requirements](#dependencies-and-licensing).
+
 ### One-command play
 
 Close other audio hosts first, then run from `hosts/vst3-host`:

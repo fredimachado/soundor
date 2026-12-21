@@ -118,6 +118,7 @@ namespace soundor::vst3host
         std::function<std::unique_ptr<EditorWindow>(const std::string& title, int width, int height,
                                                     EditorWindow::Callbacks callbacks, std::string& error)>
             createWindow;
+        bool standalone = false;
     };
 
     class Plugin final : public HostListener

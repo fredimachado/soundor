@@ -20,6 +20,7 @@
 #include <soundor/ui/Style.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +45,8 @@ namespace soundor::vst3
         // The native view, as the engine takes it (an XID as a pointer, an
         // NSView*, an HWND).
         [[nodiscard]] virtual void* view() const noexcept = 0;
+        /** Optional host action, bound only for standalone editors. */
+        [[nodiscard]] virtual std::function<bool()> audioSettings() const { return {}; }
         virtual void resize(int width, int height) = 0;
         virtual void setCursor(ui::Cursor shape) = 0;
         // Its top-left corner on the screen, in physical pixels; nullopt where

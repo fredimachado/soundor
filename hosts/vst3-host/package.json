@@ -36,6 +36,7 @@
   "scripts": {
     "build": "tsc -b && tsdown --clean",
     "test": "vitest run",
+    "standalone": "node ../../native-toolchain/src/cli.ts run cmake -P cmake/Standalone.cmake",
     "build:native": "node src/cli.ts prepare --mode source",
     "test:native": "node scripts/native.ts test",
     "tidy:native": "node ../../native-toolchain/src/cli.ts run cmake --workflow --preset tidy",

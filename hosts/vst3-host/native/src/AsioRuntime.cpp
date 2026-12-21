@@ -287,6 +287,17 @@ namespace soundor::vst3host
             return paContinue;
         }
 
+        Setup makeSetup(double sampleRate, int32 block)
+        {
+            Setup setup;
+            setup.sampleRate = sampleRate;
+            setup.blockSize = block;
+            setup.processMode = Vst::kRealtime;
+            setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
+            setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
+            return setup;
+        }
+
         // Heap-owned player retaining EventLoop, Plugin, callbacks, stream,
         // state, and PortAudio initialization so queued tasks and uncertain
         // teardowns never dangle against stack locals.
@@ -499,16 +510,6 @@ namespace soundor::vst3host
                     {
                         const auto blockSize = static_cast<int32>(std::max<size_t>(
                             static_cast<size_t>(settings.frames), static_cast<size_t>(report.driverFrames)));
-                        auto makeSetup = [](double sampleRate, int32 block) -> Setup
-                        {
-                            Setup setup;
-                            setup.sampleRate = sampleRate;
-                            setup.blockSize = block;
-                            setup.processMode = Vst::kRealtime;
-                            setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
-                            setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
-                            return setup;
-                        };
 
                         auto verifyActiveWithEditor = [this](std::string& verifyError) -> bool
                         {
@@ -529,10 +530,10 @@ namespace soundor::vst3host
                         bool unrecoverable = false;
                         const bool ready = pluginLifecycle.prepare(
                             report.rate, blockSize,
-                            [this, &makeSetup, persistConfirmed](double sampleRate, int32 block,
-                                                                 std::string& loadError) -> bool
+                            [this, persistConfirmed](double sampleRate, int32 block, std::string& loadError) -> bool
                             {
                                 PluginCallbacks callbacks;
+                                callbacks.standalone = true;
                                 callbacks.emit = [this](const std::string& event, const Json& /*params*/)
                                 {
                                     if (! queuedAlive.load(std::memory_order_acquire))
@@ -549,7 +550,10 @@ namespace soundor::vst3host
                                         monitor ? &*monitor : nullptr, *controller,
                                         session ? session->editorSizePath() : std::filesystem::path {});
                                     if (window)
+                                    {
                                         editorHwnd = GetAncestor(static_cast<HWND>(window->parentHandle()), GA_ROOT);
+                                        attachAsioSettingsMenu(editorHwnd, [this] { openSettingsFromEditor(); });
+                                    }
                                     return window;
                                 };
 
@@ -587,10 +591,9 @@ namespace soundor::vst3host
                                     editorError = "plugin editor failed to open";
                                     return false;
                                 }
-                                attachAsioSettingsMenu(editorHwnd, [this] { openSettingsFromEditor(); });
                                 return true;
                             },
-                            [this, &makeSetup](double sampleRate, int32 block, std::string&) -> bool
+                            [this](double sampleRate, int32 block, std::string&) -> bool
                             {
                                 plugin->configure(makeSetup(sampleRate, block));
                                 return true;
@@ -922,18 +925,19 @@ namespace soundor::vst3host
                                                           std::memory_order_relaxed);
         }
 
+        struct OleGuard
+        {
+            bool active = SUCCEEDED(OleInitialize(nullptr));
+            ~OleGuard()
+            {
+                if (active)
+                    OleUninitialize();
+            }
+        };
+
         int runAsioList()
         {
-            const HRESULT ole = OleInitialize(nullptr);
-            struct OleGuard
-            {
-                bool active;
-                ~OleGuard()
-                {
-                    if (active)
-                        OleUninitialize();
-                }
-            } oleGuard { SUCCEEDED(ole) };
+            const OleGuard oleGuard;
 
             const PaError initErr = Pa_Initialize();
             if (initErr != paNoError)
@@ -979,7 +983,8 @@ namespace soundor::vst3host
         }
 
         int runAsioSession(const std::string& bundle, const AudioSettings& initial, bool persistConfirmed,
-                           std::optional<std::string> initialInvalidError, bool toolbar)
+                           std::optional<std::string> initialInvalidError, bool toolbar,
+                           const std::filesystem::path& settingsPath)
         {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             ensureCpuRendererIfUnset();
@@ -988,7 +993,7 @@ namespace soundor::vst3host
             if (toolbar)
                 player->monitor.emplace();
             player->bundlePath = bundle;
-            player->settingsPath = defaultAsioSettingsPath();
+            player->settingsPath = settingsPath;
             player->lastRequestedSettings = initial;
             player->init(persistConfirmed);
 
@@ -1018,8 +1023,7 @@ namespace soundor::vst3host
             {
                 player->controller->refreshDeviceList();
                 player->controller->setIdleError(*initialInvalidError);
-                std::fprintf(stderr, "soundor-vst3-host: saved ASIO settings invalid: %s\n",
-                             initialInvalidError->c_str());
+                std::fprintf(stderr, "soundor-vst3-host: ASIO setup: %s\n", initialInvalidError->c_str());
                 if (! runOwnerlessRecovery())
                     return finish(1);
             }
@@ -1046,6 +1050,32 @@ namespace soundor::vst3host
         }
     } // namespace
 
+    int checkStandalonePlugin(const std::string& bundle)
+    {
+        // No editor, ASIO driver, preferences, or saved plugin state.
+        const OleGuard oleGuard;
+        auto loop = EventLoop::create(false);
+        PluginCallbacks callbacks;
+        callbacks.standalone = true;
+        callbacks.emit = [](const std::string&, const Json&) {};
+        Plugin plugin(*loop, false, std::move(callbacks));
+        plugin.load(bundle, "", "", makeSetup(44100, 128));
+        return plugin.active() && plugin.mainInputChannels() == 1 && plugin.mainOutputChannels() == 2 ? 0 : 2;
+    }
+
+    int runStandalone(const std::string& bundle, const std::filesystem::path& settingsPath, bool toolbar)
+    {
+        const auto saved = readSettings(settingsPath);
+        if (const auto* settings = std::get_if<AudioSettings>(&saved))
+            return runAsioSession(bundle, *settings, true, std::nullopt, toolbar, settingsPath);
+        // Never guess a driver on another machine.
+        const auto* invalid = std::get_if<Invalid>(&saved);
+        return runAsioSession(bundle, AudioSettings { .driver = {}, .input = 1 }, true,
+                              invalid ? invalid->error
+                                      : "Choose an ASIO driver, input and output pair, then select Apply.",
+                              toolbar, settingsPath);
+    }
+
     int runAsio(const Request& request)
     {
         if (std::holds_alternative<List>(request))
@@ -1058,7 +1088,7 @@ namespace soundor::vst3host
                 .firstOutput = 1,
                 .frames = play->frames,
             };
-            return runAsioSession(play->bundle, initial, false, std::nullopt, play->toolbar);
+            return runAsioSession(play->bundle, initial, false, std::nullopt, play->toolbar, defaultAsioSettingsPath());
         }
         const auto& restore = std::get<Restore>(request);
         const std::filesystem::path path = defaultAsioSettingsPath();
@@ -1067,6 +1097,6 @@ namespace soundor::vst3host
         std::optional<std::string> invalidError;
         if (const auto* inv = std::get_if<Invalid>(&saved))
             invalidError = inv->error;
-        return runAsioSession(restore.bundle, initial, true, std::move(invalidError), restore.toolbar);
+        return runAsioSession(restore.bundle, initial, true, std::move(invalidError), restore.toolbar, path);
     }
 } // namespace soundor::vst3host

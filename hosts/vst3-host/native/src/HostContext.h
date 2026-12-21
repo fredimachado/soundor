@@ -49,12 +49,16 @@ namespace soundor::vst3host
     class HostApplication final : public Vst::HostApplication
     {
     public:
-        explicit HostApplication(FUnknown* runLoop) : runLoop_(runLoop) {}
+        explicit HostApplication(FUnknown* runLoop, bool standalone = false)
+            : runLoop_(runLoop), standalone_(standalone)
+        {
+        }
         tresult PLUGIN_API getName(Vst::String128 name) override;
         tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override;
 
     private:
         [[maybe_unused]] FUnknown* runLoop_; // Linux only
+        bool standalone_;
     };
 
     /** What the plugin's controller and editor ask of the host. */

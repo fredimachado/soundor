@@ -9,6 +9,7 @@ import {
   openURL,
 } from 'soundor:host';
 import { parameters } from 'soundor:parameters';
+import { openAudioSettings } from 'soundor:standalone';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
 import { hostContext } from './context';
@@ -46,6 +47,10 @@ describe('soundor:parameters', () => {
       .toEqualTypeOf<boolean | ((current: boolean) => boolean)>();
     expect(parameters.steps.info).toMatchObject({ min: 1, max: 8 });
   });
+});
+
+it('does not offer native audio settings in a web preview', () => {
+  expect(openAudioSettings).toBeUndefined();
 });
 
 describe('soundor:host', () => {

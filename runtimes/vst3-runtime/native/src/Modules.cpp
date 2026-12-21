@@ -636,6 +636,26 @@ namespace soundor::vst3::modules
         };
     } // namespace
 
+    void installStandalone(js::Context& context, const std::function<bool()>& settings)
+    {
+        js::registerNativeModule(
+            context, "soundor:standalone",
+            { [settings](ContextState& ctx, jsi::Object& exports)
+              {
+                  if (! settings)
+                  {
+                      bind::setProperty(ctx, exports, "openAudioSettings", jsi::Value::undefined());
+                      return;
+                  }
+                  bind::setProperty(ctx, exports, "openAudioSettings",
+                                    bind::closure(ctx, "openAudioSettings", 0,
+                                                  [settings](ContextState&, const jsi::Value&, const jsi::Value*,
+                                                             std::size_t) { return jsi::Value(settings()); }));
+              },
+              {},
+              {} });
+    }
+
     void installState(js::Context& context, Controller& controller)
     {
         bind::setContextData(context, &stateKey, std::make_shared<StateBinding>(controller));

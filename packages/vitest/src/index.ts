@@ -83,6 +83,7 @@ const modules = new Set([
   'presets',
   'midi',
   'host',
+  'standalone',
   'env',
   'native',
   'storage',
@@ -363,6 +364,8 @@ function virtualModule(
       header +
       `export let env;\nsubscribeTestRuntime(runtime => { env = runtime.env; });`
     );
+  if (name === 'standalone')
+    return 'export const openAudioSettings = undefined;';
   if (name === 'host')
     return (
       header +

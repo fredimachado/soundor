@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,8 @@ namespace soundor::vst3host
 {
     namespace
     {
+        // The VST3 runtime discovers this per-window system command on attachment.
+        constexpr auto audioSettingsProperty = L"Soundor.AudioSettingsCommand.v1";
         constexpr UINT_PTR kEditorSubclassId = 0x53415349U; // 'SASI'
         constexpr UINT kMsgRefreshDialog = WM_APP + 0x21U;
 
@@ -306,6 +309,10 @@ namespace soundor::vst3host
                 {
                     if (ctx == nullptr)
                         return FALSE;
+#if defined(SOUNDOR_STANDALONE_ICON)
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG,
+                                 reinterpret_cast<LPARAM>(LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1))));
+#endif
                     gActiveSettingsDialog = hwnd;
                     ctx->updatingControls = true;
                     populateDriverCombo(hwnd, *ctx);
@@ -458,6 +465,7 @@ namespace soundor::vst3host
             }
             if (msg == WM_NCDESTROY)
             {
+                RemovePropW(hwnd, audioSettingsProperty);
                 RemoveWindowSubclass(hwnd, &editorMenuSubclassProc, kEditorSubclassId);
                 gEditorOpenSettingsCallback = nullptr;
             }
@@ -524,12 +532,18 @@ namespace soundor::vst3host
         gEditorOpenSettingsCallback = std::move(onOpenSettings);
         if (SetWindowSubclass(editorHwnd, &editorMenuSubclassProc, kEditorSubclassId, 0) == FALSE)
             gEditorOpenSettingsCallback = nullptr;
+        else
+            SetPropW(editorHwnd, audioSettingsProperty,
+                     std::bit_cast<HANDLE>(static_cast<UINT_PTR>(kSysMenuAudioSettingsId)));
     }
 
     void detachAsioSettingsMenu(HWND editorHwnd)
     {
         if (editorHwnd != nullptr && IsWindow(editorHwnd) != 0)
+        {
+            RemovePropW(editorHwnd, audioSettingsProperty);
             RemoveWindowSubclass(editorHwnd, &editorMenuSubclassProc, kEditorSubclassId);
+        }
         gEditorOpenSettingsCallback = nullptr;
     }
 } // namespace soundor::vst3host

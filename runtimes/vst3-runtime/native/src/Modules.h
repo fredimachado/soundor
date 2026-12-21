@@ -5,6 +5,7 @@
 // midi, host, storage, fs): written once here and driven by the
 // descriptor, never generated per plugin.
 //
+// - soundor:standalone: optional actions supplied by the editor's host.
 // - soundor:state: one object per field (get, set, beginGesture, endGesture,
 //   subscribe) and onRestored, converting between JavaScript values and the
 //   field's canonical JSON by its type, with the generated bindings' rules
@@ -17,6 +18,8 @@
 
 #include <soundor/js/Context.h>
 
+#include <functional>
+
 namespace soundor::vst3
 {
     class Controller;
@@ -26,6 +29,7 @@ namespace soundor::vst3
     {
         namespace js = soundor::js;
 
+        void installStandalone(js::Context& context, const std::function<bool()>& settings);
         void installState(js::Context& context, Controller& controller);
         void dispatchState(js::Context& context);
         void installPresets(js::Context& context, Presets& presets);

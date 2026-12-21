@@ -21,6 +21,7 @@ target_include_directories(soundor_vst3_host_asio_test PRIVATE ../src)
 target_link_libraries(soundor_vst3_host_asio_test PRIVATE Threads::Threads)
 if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
   target_sources(soundor_vst3_host_asio_test PRIVATE
+    ../src/AsioSettingsDialog.cpp
     ../src/AsioToolbar.cpp ../src/EditorWindowWindows.cpp ../src/EventLoopWindows.cpp)
   target_link_libraries(soundor_vst3_host_asio_test PRIVATE comctl32 user32 gdi32)
   target_compile_definitions(soundor_vst3_host_asio_test PRIVATE

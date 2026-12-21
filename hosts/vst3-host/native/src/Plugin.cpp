@@ -86,7 +86,7 @@ namespace soundor::vst3host
         runLoop_ = owned(new RunLoop(loop_));
         hostContext_ = owned(new HostApplication(runLoop_->unknownCast()));
 #else
-        hostContext_ = owned(new HostApplication(nullptr));
+        hostContext_ = owned(new HostApplication(nullptr, callbacks_.standalone));
 #endif
         componentHandler_ = owned(new ComponentHandler(*this));
     }

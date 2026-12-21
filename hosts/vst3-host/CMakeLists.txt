@@ -162,11 +162,36 @@ if(WIN32)
                                            native/src/EditorAreaWindows.cpp)
   target_link_libraries(soundor-vst3-host PRIVATE user32 gdi32)
   if(SOUNDOR_VST3_HOST_ASIO)
-    target_sources(soundor-vst3-host PRIVATE native/src/AsioCore.cpp native/src/AsioRuntime.cpp native/src/LiveProcess.cpp
-                                             native/src/SessionStorage.cpp
-                                             native/src/AsioToolbar.cpp native/src/AsioSettingsDialog.cpp native/src/AsioSettings.rc)
+    set(asio_sources native/src/AsioCore.cpp native/src/AsioRuntime.cpp native/src/LiveProcess.cpp
+                     native/src/SessionStorage.cpp native/src/AsioToolbar.cpp
+                     native/src/AsioSettingsDialog.cpp native/src/AsioSettings.rc)
+    target_sources(soundor-vst3-host PRIVATE ${asio_sources})
     target_compile_definitions(soundor-vst3-host PRIVATE SOUNDOR_VST3_HOST_HAS_ASIO=1)
     target_link_libraries(soundor-vst3-host PRIVATE portaudio ASIO::host comctl32)
+
+    # GUI-only player. No protocol main, SDL, ImGui or built-in test plugin.
+    add_executable(soundor-standalone WIN32 EXCLUDE_FROM_ALL
+      native/src/StandaloneWindows.cpp native/src/StandaloneWindows.manifest
+      native/src/Bundle.cpp native/src/HostContext.cpp
+      native/src/Plugin.cpp native/src/Ipc.cpp native/src/Json.cpp
+      native/src/EditorWindowWindows.cpp native/src/EventLoopWindows.cpp ${asio_sources})
+    target_include_directories(soundor-standalone PRIVATE native/src "${CMAKE_BINARY_DIR}/generated")
+    target_link_libraries(soundor-standalone PRIVATE soundor_vst3_sdk_hosting
+      portaudio ASIO::host comctl32 user32 gdi32)
+    soundor_vst3_host_warnings(soundor-standalone)
+    soundor_vst3_host_output(soundor-standalone RUNTIME "${CMAKE_BINARY_DIR}/bin")
+    set(SOUNDOR_STANDALONE_ICON "" CACHE FILEPATH "Optional Windows application icon (.ico)")
+    if(SOUNDOR_STANDALONE_ICON)
+      configure_file("${SOUNDOR_STANDALONE_ICON}" "${CMAKE_BINARY_DIR}/generated/application.ico" COPYONLY)
+      set_source_files_properties(native/src/StandaloneIcon.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_BINARY_DIR}/generated/application.ico")
+      target_sources(soundor-standalone PRIVATE native/src/StandaloneIcon.rc)
+      target_compile_definitions(soundor-standalone PRIVATE SOUNDOR_STANDALONE_ICON=1)
+    endif()
+    configure_file("${SOUNDOR_PORTAUDIO_DIR}/LICENSE.txt" "standalone-licenses/PortAudio.txt" COPYONLY)
+    configure_file("${SOUNDOR_ASIO_ROOT}/LICENSE.txt" "standalone-licenses/ASIO.txt" COPYONLY)
+    configure_file("${SOUNDOR_ASIO_ROOT}/common/LICENSE.txt" "standalone-licenses/ASIO-common.txt" COPYONLY)
+    configure_file("${sdk}/pluginterfaces/LICENSE.txt" "standalone-licenses/VST3.txt" COPYONLY)
   endif()
 elseif(APPLE)
   target_sources(soundor-vst3-host PRIVATE native/src/EventLoopMac.mm native/src/EditorWindowMac.mm

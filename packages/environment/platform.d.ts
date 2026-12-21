@@ -1,5 +1,13 @@
 // soundor:host (the host's state and this plugin's identity), soundor:storage
-// and soundor:fs (data private to the plugin).
+// and soundor:fs (data private to the plugin), and optional standalone actions.
+
+declare module 'soundor:standalone' {
+  /**
+   * Requests the standalone player's Audio Settings dialog. Returns true if
+   * the request was posted. Undefined when this editor has no such host.
+   */
+  export const openAudioSettings: (() => boolean) | undefined;
+}
 
 declare module 'soundor:host' {
   /** The runtime and native binary's environment; browser detection is best effort. */

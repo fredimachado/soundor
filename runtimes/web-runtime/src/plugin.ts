@@ -147,6 +147,7 @@ const MODULES: Readonly<Record<string, string>> = {
   'soundor:midi': 'modules/midi',
   'soundor:parameters': 'modules/parameters',
   'soundor:host': 'modules/host',
+  'soundor:standalone': 'modules/standalone',
   'soundor:ui': 'modules/ui',
   'soundor:storage': 'modules/storage',
   'soundor:fs': 'modules/fs',

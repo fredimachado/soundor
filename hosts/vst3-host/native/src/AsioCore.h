@@ -70,6 +70,8 @@ namespace soundor::vst3host
 
     Request parseAsio(std::span<const std::string_view> args);
     int runAsio(const Request& request);
+    int checkStandalonePlugin(const std::string& bundle);
+    int runStandalone(const std::string& bundle, const std::filesystem::path& settingsPath, bool toolbar);
 
     Saved readSettings(const std::filesystem::path& path);
     void saveSettings(const std::filesystem::path& path, const AudioSettings& settings);

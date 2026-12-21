@@ -261,11 +261,12 @@ namespace soundor::vst3
         options.dataDirectory = dataDirectory(definition.id);
         options.parameters = uiParameters;
         Controller* target = &owner;
-        options.installModules = [target](js::Context& context)
+        options.installModules = [target, settings = window->audioSettings()](js::Context& context)
         {
             if (const auto& midiHost = target->midiHost())
                 midi::install(context, midiHost);
             history::install(context, target->historyManager());
+            modules::installStandalone(context, settings);
             modules::installState(context, *target);
             modules::installPresets(context, target->presetService());
             modules::installNative(context, *target);

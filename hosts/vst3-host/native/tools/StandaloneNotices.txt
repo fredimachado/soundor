@@ -1,0 +1,14 @@
+Soundor standalone audio player for Windows x64
+
+Extract the entire folder before launching. Keep the executable and its
+matching .vst3 folder together. The plugin has its own notices and terms.
+
+This local build contains Soundor's VST3 host code, Steinberg VST3 SDK hosting
+helpers, PortAudio with Soundor's ASIO backend adaptations, and Steinberg ASIO
+SDK host helpers. See the licenses directory for their respective terms.
+
+VST and ASIO are trademarks of Steinberg Media Technologies GmbH.
+
+This ZIP is a local test build. Before distributing it, review the plugin's
+terms and the applicable Steinberg ASIO licensing and branding requirements.
+An archive of binaries and notices alone does not provide corresponding source.
