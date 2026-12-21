@@ -507,116 +507,125 @@ namespace soundor::vst3host
                 hooks.preparePlugin = [this](const StreamReport& report, const AudioSettings& settings,
                                              AsioAttempt& attempt, std::string& error)
                 {
-                    const auto blockSize = static_cast<int32>(std::max<size_t>(
-                        static_cast<size_t>(settings.frames), static_cast<size_t>(report.driverFrames)));
-                    auto makeSetup = [](double sampleRate, int32 block) -> Setup
+                    try
                     {
-                        Setup setup;
-                        setup.sampleRate = sampleRate;
-                        setup.blockSize = block;
-                        setup.processMode = Vst::kRealtime;
-                        setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
-                        setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
-                        return setup;
-                    };
-
-                    auto verifyActiveWithEditor = [this](std::string& verifyError) -> bool
-                    {
-                        if (! plugin || ! plugin->loaded() || ! plugin->active() || plugin->mainInputChannels() != 1
-                            || plugin->mainOutputChannels() != 2)
+                        const auto blockSize = static_cast<int32>(std::max<size_t>(
+                            static_cast<size_t>(settings.frames), static_cast<size_t>(report.driverFrames)));
+                        auto makeSetup = [](double sampleRate, int32 block) -> Setup
                         {
-                            verifyError = "plugin did not stay active in mono-to-stereo layout";
-                            return false;
-                        }
-                        if (! plugin->editorOpen() || editorHwnd == nullptr)
-                        {
-                            verifyError = "plugin editor window is not open";
-                            return false;
-                        }
-                        return true;
-                    };
+                            Setup setup;
+                            setup.sampleRate = sampleRate;
+                            setup.blockSize = block;
+                            setup.processMode = Vst::kRealtime;
+                            setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
+                            setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
+                            return setup;
+                        };
 
-                    bool unrecoverable = false;
-                    const bool ready = pluginLifecycle.prepare(
-                        report.rate, blockSize,
-                        [this, &makeSetup](double sampleRate, int32 block, std::string& loadError) -> bool
+                        auto verifyActiveWithEditor = [this](std::string& verifyError) -> bool
                         {
-                            PluginCallbacks callbacks;
-                            callbacks.emit = [this](const std::string& event, const Json& /*params*/)
-                            {
-                                if (! queuedAlive.load(std::memory_order_acquire))
-                                    return;
-                                if (event == "editorClosed" && controller)
-                                    controller->requestClose();
-                            };
-                            callbacks.createWindow = [this](const std::string& title, int width, int height,
-                                                            EditorWindow::Callbacks windowCallbacks,
-                                                            std::string& winError)
-                            {
-                                auto window = EditorWindow::create(*loop, title, width, height,
-                                                                   std::move(windowCallbacks), winError);
-                                if (window)
-                                    editorHwnd = static_cast<HWND>(window->parentHandle());
-                                return window;
-                            };
-
-                            plugin = std::make_unique<Plugin>(*loop, true, std::move(callbacks));
-                            plugin->load(bundlePath, "", "", makeSetup(sampleRate, block));
-                            if (! plugin->active() || plugin->mainInputChannels() != 1
+                            if (! plugin || ! plugin->loaded() || ! plugin->active() || plugin->mainInputChannels() != 1
                                 || plugin->mainOutputChannels() != 2)
                             {
-                                loadError = "plugin \"" + plugin->name() + "\" negotiated "
-                                            + std::to_string(plugin->mainInputChannels()) + " input(s) and "
-                                            + std::to_string(plugin->mainOutputChannels())
-                                            + " output(s); active mono-to-stereo layout is required";
+                                verifyError = "plugin did not stay active in mono-to-stereo layout";
                                 return false;
                             }
-                            return true;
-                        },
-                        [this](std::string& editorError) -> bool
-                        {
-                            plugin->openEditor(std::nullopt);
                             if (! plugin->editorOpen() || editorHwnd == nullptr)
                             {
-                                editorError = "plugin editor failed to open";
+                                verifyError = "plugin editor window is not open";
                                 return false;
                             }
-                            attachAsioSettingsMenu(editorHwnd, [this] { openSettingsFromEditor(); });
                             return true;
-                        },
-                        [this, &makeSetup](double sampleRate, int32 block, std::string&) -> bool
-                        {
-                            plugin->configure(makeSetup(sampleRate, block));
-                            return true;
-                        },
-                        verifyActiveWithEditor, unrecoverable, error);
+                        };
 
-                    if (! ready)
+                        bool unrecoverable = false;
+                        const bool ready = pluginLifecycle.prepare(
+                            report.rate, blockSize,
+                            [this, &makeSetup](double sampleRate, int32 block, std::string& loadError) -> bool
+                            {
+                                PluginCallbacks callbacks;
+                                callbacks.emit = [this](const std::string& event, const Json& /*params*/)
+                                {
+                                    if (! queuedAlive.load(std::memory_order_acquire))
+                                        return;
+                                    if (event == "editorClosed" && controller)
+                                        controller->requestClose();
+                                };
+                                callbacks.createWindow = [this](const std::string& title, int width, int height,
+                                                                EditorWindow::Callbacks windowCallbacks,
+                                                                std::string& winError)
+                                {
+                                    auto window = EditorWindow::create(*loop, title, width, height,
+                                                                       std::move(windowCallbacks), winError);
+                                    if (window)
+                                        editorHwnd = static_cast<HWND>(window->parentHandle());
+                                    return window;
+                                };
+
+                                plugin = std::make_unique<Plugin>(*loop, true, std::move(callbacks));
+                                plugin->load(bundlePath, "", "", makeSetup(sampleRate, block));
+                                if (! plugin->active() || plugin->mainInputChannels() != 1
+                                    || plugin->mainOutputChannels() != 2)
+                                {
+                                    loadError = "plugin \"" + plugin->name() + "\" negotiated "
+                                                + std::to_string(plugin->mainInputChannels()) + " input(s) and "
+                                                + std::to_string(plugin->mainOutputChannels())
+                                                + " output(s); active mono-to-stereo layout is required";
+                                    return false;
+                                }
+                                return true;
+                            },
+                            [this](std::string& editorError) -> bool
+                            {
+                                plugin->openEditor(std::nullopt);
+                                if (! plugin->editorOpen() || editorHwnd == nullptr)
+                                {
+                                    editorError = "plugin editor failed to open";
+                                    return false;
+                                }
+                                attachAsioSettingsMenu(editorHwnd, [this] { openSettingsFromEditor(); });
+                                return true;
+                            },
+                            [this, &makeSetup](double sampleRate, int32 block, std::string&) -> bool
+                            {
+                                plugin->configure(makeSetup(sampleRate, block));
+                                return true;
+                            },
+                            verifyActiveWithEditor, unrecoverable, error);
+
+                        if (! ready)
+                        {
+                            if (unrecoverable && controller)
+                                controller->failAndClose(error);
+                            return false;
+                        }
+
+                        const auto inBuses = plugin->inputBusChannels();
+                        const auto outBuses = plugin->outputBusChannels();
+                        state->job.inputs.assign(inBuses.size(), {});
+                        for (size_t bus = 0; bus < inBuses.size(); ++bus)
+                        {
+                            state->job.inputs[bus].assign(static_cast<size_t>(std::max<int32>(inBuses[bus], 0)),
+                                                          nullptr);
+                        }
+                        state->job.outputChannels.assign(outBuses.size(), 0);
+                        if (! outBuses.empty())
+                            state->job.outputChannels[0] = 2;
+                        state->job.output.resize(state->renderState.capacity * 2 * sizeof(float));
+                        state->job.outputChanges.reserve(64);
+                        state->job.outputEvents.reserve(64);
+                        state->job.warnings.reserve(16);
+                        state->renderState.gain = 0.0F;
+                        state->plugin = plugin.get();
+
+                        attempt.report.pluginSamples = plugin->latencySamples();
+                        return true;
+                    }
+                    catch (const std::exception& ex)
                     {
-                        if (unrecoverable && controller)
-                            controller->failAndClose(error);
+                        error = ex.what();
                         return false;
                     }
-
-                    const auto inBuses = plugin->inputBusChannels();
-                    const auto outBuses = plugin->outputBusChannels();
-                    state->job.inputs.assign(inBuses.size(), {});
-                    for (size_t bus = 0; bus < inBuses.size(); ++bus)
-                    {
-                        state->job.inputs[bus].assign(static_cast<size_t>(std::max<int32>(inBuses[bus], 0)), nullptr);
-                    }
-                    state->job.outputChannels.assign(outBuses.size(), 0);
-                    if (! outBuses.empty())
-                        state->job.outputChannels[0] = 2;
-                    state->job.output.resize(state->renderState.capacity * 2 * sizeof(float));
-                    state->job.outputChanges.reserve(64);
-                    state->job.outputEvents.reserve(64);
-                    state->job.warnings.reserve(16);
-                    state->renderState.gain = 0.0F;
-                    state->plugin = plugin.get();
-
-                    attempt.report.pluginSamples = plugin->latencySamples();
-                    return true;
                 };
 
                 hooks.startAttempt = [this](AsioAttempt& attempt, std::string& error)

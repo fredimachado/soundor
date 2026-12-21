@@ -895,7 +895,27 @@ namespace soundor::vst3host
             return;
         }
 
-        if (hooks_.preparePlugin && ! hooks_.preparePlugin(active_->report, candidate, *active_, error))
+        bool prepareOk = true;
+        if (hooks_.preparePlugin)
+        {
+            try
+            {
+                prepareOk = hooks_.preparePlugin(active_->report, candidate, *active_, error);
+            }
+            catch (const std::exception& ex)
+            {
+                prepareOk = false;
+                if (error.empty())
+                    error = ex.what();
+            }
+            catch (...)
+            {
+                prepareOk = false;
+                if (error.empty())
+                    error = "VST3 plugin preparation threw an unknown exception";
+            }
+        }
+        if (! prepareOk)
         {
             if (! teardownActiveAttempt(false))
                 return;
@@ -1134,7 +1154,7 @@ namespace soundor::vst3host
         const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
         active_->lastProgressAtMs = now;
         if (active_->stats != nullptr)
-            active_->lastProcessedBlocks = active_->stats->processedBlocks.load(std::memory_order_relaxed);
+            active_->lastProcessedBlocks = active_->stats->processedBlocks.load(std::memory_order_acquire);
         notifyStateChanged();
     }
 
@@ -1176,6 +1196,11 @@ namespace soundor::vst3host
             hooks_.isStreamActive ? hooks_.isStreamActive() : std::optional<bool>(true);
         if (exitLatched_ || shutdownDone_ || ! active_.has_value())
             return;
+        const uint64_t processed =
+            active_->stats != nullptr ? active_->stats->processedBlocks.load(std::memory_order_acquire) : 0;
+        const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
+        if (exitLatched_ || shutdownDone_ || ! active_.has_value())
+            return;
         if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
         {
             enterPreserved("ASIO backend entered preserved state");
@@ -1184,9 +1209,6 @@ namespace soundor::vst3host
         const bool invalidated = hooks_.generation && hooks_.generation() != active_->startGeneration;
         const bool fatal = active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire);
         const bool inactiveOrError = ! streamActive.has_value() || ! *streamActive;
-        const uint64_t processed =
-            active_->stats != nullptr ? active_->stats->processedBlocks.load(std::memory_order_relaxed) : 0;
-        const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
 
         if (const auto* starting = std::get_if<Starting>(&playback_))
         {

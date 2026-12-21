@@ -1,6 +1,7 @@
 // Hardware-free unit tests for ASIO argument parsing, device selection,
 // callback rendering, and lifecycle teardown.
 #include "AsioCore.h"
+#include "AsioPublication.h"
 #include "Json.h"
 
 #include <array>
@@ -1011,6 +1012,76 @@ namespace
             CHECK(processedOk);
             CHECK(out0[0] > 0.2F && out1[0] < -0.2F);
         }
+
+        // 9. Shared final driver output publication gate (finalizeDriverOutputPublication):
+        //    simulated queued nonzero samples emitted by PortAudio's buffer processor without
+        //    any fresh plugin callback (e.g. requested 192 frames on fixed 128-frame driver).
+        {
+            std::atomic<unsigned long> gen { 7 };
+
+            // 9a. Expected generation retains queued nonzero samples (both with and without postOutput).
+            std::array<int32_t, 8> ch0 { 11, 22, 33, 44, 55, 66, 77, 88 };
+            std::array<int32_t, 8> ch1 { -11, -22, -33, -44, -55, -66, -77, -88 };
+            int outputReadyCalls = 0;
+            const bool keptWithPost = finalizeDriverOutputPublication(
+                7UL, [&]() noexcept { return gen.load(std::memory_order_acquire); }, true,
+                [&]() noexcept
+                {
+                    std::ranges::fill(ch0, 0);
+                    std::ranges::fill(ch1, 0);
+                },
+                [&]() noexcept { ++outputReadyCalls; });
+            CHECK(keptWithPost);
+            CHECK(outputReadyCalls == 1);
+            CHECK(ch0[0] == 11 && ch0[7] == 88 && ch1[0] == -11 && ch1[7] == -88);
+
+            const bool keptNoPost = finalizeDriverOutputPublication(
+                7UL, [&]() noexcept { return gen.load(std::memory_order_acquire); }, false,
+                [&]() noexcept
+                {
+                    std::ranges::fill(ch0, 0);
+                    std::ranges::fill(ch1, 0);
+                },
+                [&]() noexcept { ++outputReadyCalls; });
+            CHECK(keptNoPost);
+            CHECK(outputReadyCalls == 1);
+            CHECK(ch0[0] == 11 && ch1[7] == -88);
+
+            // 9b. Stale generation silences ALL channels even when postOutput == false (no ASIOOutputReady).
+            gen.store(8, std::memory_order_release);
+            const bool staleNoPost = finalizeDriverOutputPublication(
+                7UL, [&]() noexcept { return gen.load(std::memory_order_acquire); }, false,
+                [&]() noexcept
+                {
+                    std::ranges::fill(ch0, 0);
+                    std::ranges::fill(ch1, 0);
+                },
+                [&]() noexcept { ++outputReadyCalls; });
+            CHECK(! staleNoPost);
+            CHECK(outputReadyCalls == 1);
+            for (size_t i = 0; i < ch0.size(); ++i)
+                CHECK(ch0[i] == 0 && ch1[i] == 0);
+
+            // 9c. Stale generation with postOutput == true clears ALL channels BEFORE ASIOOutputReady().
+            std::ranges::fill(ch0, 1234);
+            std::ranges::fill(ch1, -5678);
+            bool zeroWhenReadyCalled = false;
+            const bool staleWithPost = finalizeDriverOutputPublication(
+                7UL, [&]() noexcept { return gen.load(std::memory_order_acquire); }, true,
+                [&]() noexcept
+                {
+                    std::ranges::fill(ch0, 0);
+                    std::ranges::fill(ch1, 0);
+                },
+                [&]() noexcept
+                {
+                    ++outputReadyCalls;
+                    zeroWhenReadyCalled = (ch0[0] == 0 && ch0[7] == 0 && ch1[0] == 0 && ch1[7] == 0);
+                });
+            CHECK(! staleWithPost);
+            CHECK(outputReadyCalls == 2);
+            CHECK(zeroWhenReadyCalled);
+        }
     }
 
     struct FakeAttemptState
@@ -1094,6 +1165,7 @@ namespace
         std::function<void(FakeAsioEnv&)> onStartAttempt;
         std::function<void(FakeAsioEnv&)> onIsStreamActive;
         std::function<void(FakeAsioEnv&)> onQueryLiveRate;
+        std::function<void(FakeAsioEnv&)> onNowMs;
         std::function<void(FakeAsioEnv&)> onCloseAttempt;
         std::function<void(FakeAsioEnv&)> onPanel;
         std::function<void(FakeAsioEnv&)> onBeforeGateDrain;
@@ -1317,7 +1389,12 @@ namespace
                 return true;
             };
 
-            hooks.nowMs = [this] { return nowMs; };
+            hooks.nowMs = [this]
+            {
+                if (onNowMs)
+                    onNowMs(*this);
+                return nowMs;
+            };
             hooks.onStateChanged = [this]
             {
                 if (onStateChanged)
@@ -1705,6 +1782,56 @@ namespace
             controller.tick();
             CHECK(controller.exitRequested());
             CHECK(! std::holds_alternative<Playing>(controller.playback()));
+            CHECK(env.saveCalls == 0);
+            controller.shutdown();
+        }
+
+        // 6c. Invalidation or fatal error arriving during nowMs() AFTER one good processed block
+        //     must NOT confirm or save; rolls back to previous settings or goes Idle.
+        {
+            // Switching from Playing A -> Starting B: B gets 1 good block, then nowMs injects generation bump.
+            FakeAsioEnv env;
+            const AudioSettings configB { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+            AsioSessionController controller(env.makeHooks(true));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            CHECK(env.saveCalls == 1);
+
+            controller.apply(configB);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            bool injected = false;
+            env.onNowMs = [&](FakeAsioEnv& e)
+            {
+                if (! injected)
+                {
+                    injected = true;
+                    e.generation.fetch_add(1, std::memory_order_release);
+                }
+            };
+            controller.tick();
+            // Must NOT confirm B or save B; must roll back to A.
+            CHECK(env.saveCalls == 1);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == initial);
+            controller.shutdown();
+        }
+        {
+            // Initial Starting (no rollback): 1 good block, then nowMs injects fatalError -> Idle, no save.
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(true));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            env.onNowMs = [](FakeAsioEnv& e)
+            {
+                if (e.state)
+                    e.state->stats.fatalError.store(true, std::memory_order_release);
+            };
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
             CHECK(env.saveCalls == 0);
             controller.shutdown();
         }
@@ -2327,6 +2454,98 @@ namespace
             CHECK(configureCalls == 2);
             CHECK(lc.setupValid);
         }
+
+        // 11. Throwing preparePlugin hook after openAttempt never escapes teardown:
+        //     no startAttempt, stream closed cleanly, error preserved, rollback or Preserved on close failure.
+        {
+            // 11a: Switching Playing A -> B where preparePlugin throws -> tears down B and rolls back to A.
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            bool threwOnce = false;
+            env.onPreparePlugin = [&](FakeAsioEnv&)
+            {
+                if (! threwOnce)
+                {
+                    threwOnce = true;
+                    throw std::runtime_error("job allocation failed");
+                }
+            };
+            bool escaped = false;
+            try
+            {
+                controller.apply(candidate);
+            }
+            catch (...)
+            {
+                escaped = true;
+            }
+            CHECK(! escaped);
+            CHECK(threwOnce);
+            CHECK(env.startCalls == 2); // initial good + rollback good; candidate B never started
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == good);
+            CHECK(controller.lastPanelError().find("job allocation failed") != std::string::npos);
+            controller.shutdown();
+        }
+        {
+            // 11b: preparePlugin throws after openAttempt AND closeAttempt fails -> terminal Preserved, state kept.
+            FakeAsioEnv env;
+            env.onPreparePlugin = [](FakeAsioEnv&) { throw std::runtime_error("latency query failed"); };
+            env.closePreserved = true;
+            AsioSessionController controller(env.makeHooks(false));
+            bool escaped = false;
+            try
+            {
+                controller.apply(good);
+            }
+            catch (...)
+            {
+                escaped = true;
+            }
+            CHECK(! escaped);
+            CHECK(env.startCalls == 0);
+            CHECK(env.closeCalls == 1);
+            CHECK(std::holds_alternative<Preserved>(controller.playback()));
+            CHECK(env.destroyStateCalls == 0);
+            CHECK(env.paInitialized);
+            controller.shutdown();
+            CHECK(env.destroyStateCalls == 0);
+        }
+        {
+            // 11c: preparePlugin calls failAndClose and throws -> clean teardown, exitRequested, no rollback.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onPreparePlugin = [&](FakeAsioEnv&)
+            {
+                if (controllerPtr != nullptr)
+                    controllerPtr->failAndClose("fatal initial load");
+                throw std::runtime_error("fatal initial load");
+            };
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            bool escaped = false;
+            try
+            {
+                controller.apply(good);
+            }
+            catch (...)
+            {
+                escaped = true;
+            }
+            CHECK(! escaped);
+            CHECK(env.startCalls == 0);
+            CHECK(! env.streamOpen);
+            CHECK(controller.exitRequested());
+            CHECK(controller.result().error.find("fatal initial load") != std::string::npos);
+            controller.shutdown();
+            CHECK(std::holds_alternative<Closed>(controller.playback()));
+        }
     }
 
     void testCommit()
@@ -2787,11 +3006,27 @@ namespace
         // Lifetime-independent expected rate bits: published before ASIOCreateBuffers, cleared on close/error,
         // and read in sampleRateChanged without touching non-atomic theAsioStream (and using %f format).
         const size_t createBuffers = patched.find("ASIOCreateBuffers( stream->asioBufferInfos,");
+        const size_t captureOpenGen = patched.find("stream->soundorOpenGeneration = SoundorAsioGeneration();");
         const size_t publishRate =
             patched.find("InterlockedExchange64(&soundorAsioExpectedRateBits_, soundorDoubleToBits(sampleRate));");
         CHECK(createBuffers != std::string::npos);
+        CHECK(captureOpenGen != std::string::npos);
         CHECK(publishRate != std::string::npos);
+        CHECK(captureOpenGen < createBuffers);
         CHECK(publishRate < createBuffers);
+
+        // Validate generated final output-handoff call site immediately after outputBufferConverter.
+        const size_t outputConv = patched.find("theAsioStream->outputBufferConverter(");
+        const size_t pubGate = patched.find("soundor::vst3host::finalizeDriverOutputPublication(", outputConv);
+        CHECK(outputConv != std::string::npos);
+        CHECK(pubGate != std::string::npos && pubGate > outputConv);
+        if (pubGate != std::string::npos)
+        {
+            const std::string_view gateCall(patched.data() + pubGate, std::min<size_t>(400, patched.size() - pubGate));
+            CHECK(gateCall.find("theAsioStream->soundorOpenGeneration") != std::string_view::npos);
+            CHECK(gateCall.find("ZeroOutputBuffers( theAsioStream, index )") != std::string_view::npos);
+            CHECK(gateCall.find("ASIOOutputReady()") != std::string_view::npos);
+        }
 
         const size_t rateChangedFn = patched.find("static void sampleRateChanged(ASIOSampleRate sRate)\n{");
         const size_t asioMessagesFn = patched.find("static ASIOInt32 asioMessages(", rateChangedFn);

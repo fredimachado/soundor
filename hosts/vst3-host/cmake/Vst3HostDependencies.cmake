@@ -317,10 +317,19 @@ if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
 
   # 2. Private lock-free state accessors for invalidation generation, uncertain
   #    disposal preservation, latency validity, expected rate bits, and actual
-  #    driver buffer frames.
+  #    driver buffer frames, plus immutable per-stream open generation and
+  #    shared final publication gate.
+  soundor_pa_replace_required(soundor_pa_asio_updated
+    [=[    unsigned long framesPerHostCallback;]=]
+[=[    unsigned long framesPerHostCallback;
+    unsigned long soundorOpenGeneration;]=]
+    "PaAsioStream soundorOpenGeneration field")
+
   soundor_pa_replace_required(soundor_pa_asio_updated
     [=[static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */]=]
-[=[static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */
+[=[#include "AsioPublication.h"
+
+static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */
 static volatile LONG soundorAsioGeneration_ = 0;
 static volatile LONG soundorAsioPreserved_ = 0;
 static volatile LONG soundorAsioLatencyValid_ = 0;
@@ -396,11 +405,13 @@ extern "C" unsigned long SoundorAsioDriverFrames()
     }]=]
     "non-mutating ValidateAndSetSampleRate")
 
-  # 4. Publish expected rate bits before ASIOCreateBuffers (lifetime-independent
-  #    for sampleRateChanged), check ASIOGetLatencies, and publish driver frames.
+  # 4. Capture immutable open generation and publish expected rate bits before
+  #    ASIOCreateBuffers (lifetime-independent for sampleRateChanged), check
+  #    ASIOGetLatencies, and publish driver frames.
   soundor_pa_replace_required(soundor_pa_asio_updated
     [=[    asioError = ASIOCreateBuffers( stream->asioBufferInfos,]=]
-[=[    InterlockedExchange64(&soundorAsioExpectedRateBits_, soundorDoubleToBits(sampleRate));
+[=[    stream->soundorOpenGeneration = SoundorAsioGeneration();
+    InterlockedExchange64(&soundorAsioExpectedRateBits_, soundorDoubleToBits(sampleRate));
     asioError = ASIOCreateBuffers( stream->asioBufferInfos,]=]
     "publish expected sample rate before ASIOCreateBuffers")
 
@@ -552,6 +563,29 @@ extern "C" unsigned long SoundorAsioDriverFrames()
     return result;
 }]=]
     "CloseStream checked disposal before free")
+
+  # 6b. Re-check lock-free generation at final output publication on the fully
+  #     converted driver buffer immediately before optional ASIOOutputReady(),
+  #     clearing all output channels on mismatch even when PortAudio's buffer
+  #     processor emitted previously queued samples without a fresh callback.
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[                PaUtil_EndCpuLoadMeasurement( &theAsioStream->cpuLoadMeasurer, framesProcessed );
+
+                // Finally if the driver supports the ASIOOutputReady() optimization,
+                // do it here, all data are in place
+                if( theAsioStream->postOutput )
+                    ASIOOutputReady();]=]
+[=[                PaUtil_EndCpuLoadMeasurement( &theAsioStream->cpuLoadMeasurer, framesProcessed );
+
+                // Final lock-free publication gate on the converted driver buffer,
+                // immediately before optional ASIOOutputReady and regardless of postOutput.
+                soundor::vst3host::finalizeDriverOutputPublication(
+                    theAsioStream->soundorOpenGeneration,
+                    &SoundorAsioGeneration,
+                    theAsioStream->postOutput,
+                    [&]() noexcept { ZeroOutputBuffers( theAsioStream, index ); },
+                    []() noexcept { ASIOOutputReady(); });]=]
+    "final driver output publication gate")
 
   # 6. Increment invalidation generation on genuine/invalid sampleRateChanged
   #    using lifetime-independent expected rate bits (never touching non-atomic
@@ -771,7 +805,8 @@ extern "C" unsigned long SoundorAsioDriverFrames()
       message(FATAL_ERROR "PortAudio target did not contain src/hostapi/asio/pa_asio.cpp; refusing unadapted build")
     endif()
     set_target_properties(portaudio PROPERTIES SOURCES "${pa_sources_updated}")
-    target_include_directories(portaudio PRIVATE "${SOUNDOR_PORTAUDIO_DIR}/src/hostapi/asio")
+    target_include_directories(portaudio PRIVATE "${SOUNDOR_PORTAUDIO_DIR}/src/hostapi/asio"
+                                                 "${CMAKE_CURRENT_SOURCE_DIR}/native/src")
 
     if(MSVC)
       target_compile_options(portaudio PRIVATE /W0)
