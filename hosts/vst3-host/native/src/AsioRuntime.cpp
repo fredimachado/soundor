@@ -4,6 +4,7 @@
 #include "AsioSettingsDialog.h"
 #include "EditorWindow.h"
 #include "EventLoop.h"
+#include "LiveProcess.h"
 #include "Plugin.h"
 #include "SessionStorage.h"
 
@@ -34,7 +35,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -197,7 +197,7 @@ namespace soundor::vst3host
             size_t outputChannelCount = 2;
             size_t inputChannelIndex = 0;
             Plugin* plugin = nullptr;
-            ProcessJob job;
+            std::unique_ptr<LiveProcess> live;
         };
 
         int paAsioCallback(const void* inputBuffer, void* outputBuffer, unsigned long frameCount,
@@ -255,7 +255,7 @@ namespace soundor::vst3host
                 [state](std::span<const float> monoIn, std::span<float> outLeft,
                         std::span<float> outRight) -> ProcessStatus
                 {
-                    if (state->plugin == nullptr)
+                    if (state->plugin == nullptr || ! state->live)
                         return ProcessStatus::failed;
                     const std::unique_lock processing(state->plugin->processing(), std::try_to_lock);
                     if (! processing.owns_lock())
@@ -269,27 +269,9 @@ namespace soundor::vst3host
                         return ProcessStatus::busy;
                     }
 
-                    auto& job = state->job;
-                    job.frames = static_cast<int64>(monoIn.size());
-                    if (job.inputs.empty() || job.inputs[0].empty())
-                        return ProcessStatus::failed;
-                    job.inputs[0][0] = monoIn.data();
-                    const size_t stereoBytes = monoIn.size() * 2 * sizeof(float);
-                    if (job.output.size() < stereoBytes)
-                        return ProcessStatus::failed;
-                    std::memset(job.output.data(), 0, stereoBytes);
-                    job.outputChanges.clear();
-                    job.outputEvents.clear();
-                    job.warnings.clear();
-                    job.error.clear();
-
-                    state->plugin->runProcess(job);
-                    if (! job.error.empty())
-                        return ProcessStatus::failed;
-                    if (! extractPlanarStereo(std::span<const uint8_t>(job.output.data(), job.output.size()),
-                                              monoIn.size(), outLeft, outRight))
-                        return ProcessStatus::failed;
-                    return ProcessStatus::ok;
+                    const std::array ins { monoIn.data() };
+                    const std::array outs { outLeft.data(), outRight.data() };
+                    return state->live->process(ins, outs, monoIn.size()) ? ProcessStatus::ok : ProcessStatus::failed;
                 },
                 processedOk);
 
@@ -617,21 +599,7 @@ namespace soundor::vst3host
                             return false;
                         }
 
-                        const auto inBuses = plugin->inputBusChannels();
-                        const auto outBuses = plugin->outputBusChannels();
-                        state->job.inputs.assign(inBuses.size(), {});
-                        for (size_t bus = 0; bus < inBuses.size(); ++bus)
-                        {
-                            state->job.inputs[bus].assign(static_cast<size_t>(std::max<int32>(inBuses[bus], 0)),
-                                                          nullptr);
-                        }
-                        state->job.outputChannels.assign(outBuses.size(), 0);
-                        if (! outBuses.empty())
-                            state->job.outputChannels[0] = 2;
-                        state->job.output.resize(state->renderState.capacity * 2 * sizeof(float));
-                        state->job.outputChanges.reserve(64);
-                        state->job.outputEvents.reserve(64);
-                        state->job.warnings.reserve(16);
+                        state->live = std::make_unique<LiveProcess>(*plugin);
                         state->renderState.gain = 0.0F;
                         state->plugin = plugin.get();
 

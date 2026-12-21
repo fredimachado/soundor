@@ -1212,6 +1212,26 @@ namespace soundor::vst3host
         return job;
     }
 
+    ProcessContext Plugin::processContext(const Transport& transport) const
+    {
+        ProcessContext context {};
+        const double quarters =
+            static_cast<double>(transport.samplePosition) / setup_.sampleRate * transport.tempo / 60.0;
+        const double barLength = 4.0 * transport.numerator / transport.denominator;
+        context.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid
+                        | ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid
+                        | ProcessContext::kContTimeValid | (transport.playing ? ProcessContext::kPlaying : 0);
+        context.sampleRate = setup_.sampleRate;
+        context.projectTimeSamples = transport.samplePosition;
+        context.continousTimeSamples = continuousSamples_;
+        context.projectTimeMusic = quarters;
+        context.barPositionMusic = std::floor(quarters / barLength) * barLength;
+        context.tempo = transport.tempo;
+        context.timeSigNumerator = transport.numerator;
+        context.timeSigDenominator = transport.denominator;
+        return context;
+    }
+
     void Plugin::runProcess(ProcessJob& job)
     {
         // This call's own copy of the transport, written back at the end
@@ -1279,7 +1299,6 @@ namespace soundor::vst3host
         ParameterChanges outputChanges(std::max(parameterCount_, 1));
         EventList inputEvents(static_cast<int32>(std::max<size_t>(events.size(), 1)));
         EventList outputEvents(1024);
-        ProcessContext context {};
 
         size_t nextChange = 0;
         size_t nextEvent = 0;
@@ -1342,20 +1361,7 @@ namespace soundor::vst3host
             outputChanges.clearQueue();
             outputEvents.clear();
 
-            const double quarters =
-                static_cast<double>(transport.samplePosition) / setup_.sampleRate * transport.tempo / 60.0;
-            const double barLength = 4.0 * transport.numerator / transport.denominator;
-            context.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid
-                            | ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid
-                            | ProcessContext::kContTimeValid | (transport.playing ? ProcessContext::kPlaying : 0);
-            context.sampleRate = setup_.sampleRate;
-            context.projectTimeSamples = transport.samplePosition;
-            context.continousTimeSamples = continuousSamples_;
-            context.projectTimeMusic = quarters;
-            context.barPositionMusic = std::floor(quarters / barLength) * barLength;
-            context.tempo = transport.tempo;
-            context.timeSigNumerator = transport.numerator;
-            context.timeSigDenominator = transport.denominator;
+            auto context = processContext(transport);
 
             ProcessData data;
             data.processMode = setup_.processMode;

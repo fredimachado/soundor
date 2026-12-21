@@ -57,6 +57,11 @@ Default builds (`SOUNDOR_VST3_HOST_ASIO=OFF`) never fetch or link PortAudio or
 the ASIO SDK; hardware-free unit tests (`soundor_vst3_host_asio_test`) still
 build and run with ASIO off.
 
+ASIO builds also run `soundor_vst3_host_live_test`. This test loads Fixture
+Gain without an audio device. It checks short blocks, silent sidechain input,
+editor changes and ordinary C++ heap operations on the host processing thread.
+It cannot detect allocations inside a plugin DLL, the driver or other allocators.
+
 ### One-command play
 
 Close other audio hosts first, then run from `hosts/vst3-host`:
@@ -159,11 +164,12 @@ SHA-256 verified, never committed to Git):
   `ASIOGetSampleRate()` and refuses to switch drivers, fall back to WASAPI, or
   silently change sample rate; only the vendor's ASIO Control Panel changes
   hardware sample rate.
-- **Per-block processing work**: `Plugin::runProcess()` still locks and
-  allocates per call, so audio glitches remain possible under system load. The
-  callback try-locks `Plugin::processing()`, mutes on contention, fails closed
-  on errors, and reports observed callback sizes, driver overruns/underruns,
-  and host contention skips/errors separately on stream stop.
+- **Real-time limits**: the ASIO host prepares VST3 buffers and parameter
+  queues before playback. It defers edits when the editor holds the queue
+  lock and mutes a block when plugin reconfiguration holds the processing
+  lock. Plugins, drivers, large edit bursts and OS scheduling can still
+  cause glitches. On stop the host reports callback sizes, driver overruns
+  and underruns, and host skips and errors separately.
 - **Software renderer fallback**: sets process-local `SOUNDOR_RENDERER=cpu`
   only if unset.
 - **Stalled playback watchdog**: enters recovery if no processed audio block

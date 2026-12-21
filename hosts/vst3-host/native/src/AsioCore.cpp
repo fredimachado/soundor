@@ -419,23 +419,6 @@ namespace soundor::vst3host
         return base.empty() ? base : base / "Centish" / "asio-v1.json";
     }
 
-    bool extractPlanarStereo(std::span<const uint8_t> outputBytes, size_t frames, std::span<float> outLeft,
-                             std::span<float> outRight) noexcept
-    {
-        if (outLeft.size() < frames || outRight.size() < frames)
-            return false;
-        const size_t channelBytes = frames * sizeof(float);
-        if (frames > 0 && channelBytes / sizeof(float) != frames)
-            return false;
-        if (outputBytes.size() < channelBytes * 2)
-            return false;
-        if (frames == 0)
-            return true;
-        std::memcpy(outLeft.data(), outputBytes.data(), channelBytes);
-        std::memcpy(outRight.data(), outputBytes.data() + channelBytes, channelBytes);
-        return true;
-    }
-
     std::optional<double> totalLatencyMs(const StreamReport& report) noexcept
     {
         if (! report.inputMs.has_value() || ! report.outputMs.has_value())

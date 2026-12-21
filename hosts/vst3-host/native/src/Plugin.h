@@ -253,6 +253,8 @@ namespace soundor::vst3host
             bool defaultActive = false;
         };
 
+        friend class LiveProcess;
+        Vst::ProcessContext processContext(const Transport& transport) const;
         void createInstance();
         void destroyInstance();
         void negotiate(const Setup& setup);

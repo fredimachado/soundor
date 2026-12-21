@@ -9,7 +9,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -115,11 +114,6 @@ namespace soundor::vst3host
 
     inline constexpr float asioMonitorTargetGain = 0.55F;
     inline constexpr float asioMonitorGainStep = 1.0F / 480.0F;
-
-    /** Copies planar stereo float32 channels indexed by actual frame count
-        (matching Plugin::runProcess layout). */
-    bool extractPlanarStereo(std::span<const uint8_t> outputBytes, size_t frames, std::span<float> outLeft,
-                             std::span<float> outRight) noexcept;
 
     /** Real-time-safe audio callback render helper. Clears every valid output
         first, validates pointers and frame count, runs `process` on the

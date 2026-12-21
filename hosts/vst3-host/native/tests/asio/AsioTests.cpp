@@ -10,7 +10,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -827,23 +826,17 @@ namespace
             std::array<const float*, 2> ins { in0.data(), in1.data() };
             std::array<float*, 4> outs { out0.data(), out1.data(), out2.data(), out3.data() };
 
-            // Pre-sized planar buffer (capacity * 2 floats) filled with stale garbage in the tail.
-            std::vector<uint8_t> planar(capacity * 2 * sizeof(float), 0x7F);
-
             auto fakeProcess = [&](std::span<const float> monoIn, std::span<float> left, std::span<float> right)
             {
                 CHECK(monoIn.size() == shortFrames);
                 // Confirm selected input is channel 2 (0.4F), NOT channel 1 (0.9F).
                 for (float s : monoIn)
                     CHECK(approx(s, 0.4F));
-                // Write planar stereo indexed by actual frames (shortFrames), matching Plugin.cpp:1265.
-                auto* dst = reinterpret_cast<float*>(planar.data());
                 for (size_t i = 0; i < monoIn.size(); ++i)
                 {
-                    dst[i] = monoIn[i] * 1.0F;                // L = +0.4
-                    dst[shortFrames + i] = monoIn[i] * -0.5F; // R = -0.2
+                    left[i] = monoIn[i];
+                    right[i] = monoIn[i] * -0.5F;
                 }
-                CHECK(extractPlanarStereo(planar, shortFrames, left, right));
                 return ProcessStatus::ok;
             };
 
@@ -1060,15 +1053,7 @@ namespace
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
         }
 
-        // 7. extractPlanarStereo rejects undersized byte buffers.
-        {
-            std::vector<uint8_t> undersized(10, 0);
-            std::array<float, 4> l {};
-            std::array<float, 4> r {};
-            CHECK(! extractPlanarStereo(undersized, 4, l, r));
-        }
-
-        // 8. renderGuarded checks lock-free generation before processing and before publishing audio
+        // 7. renderGuarded checks lock-free generation before processing and before publishing audio
         //    (e.g. invalidation arriving while a modal panel is open or mid-render).
         {
             std::array<float, 4> in0 { 0.5F, 0.5F, 0.5F, 0.5F };
@@ -1131,7 +1116,7 @@ namespace
             CHECK(out0[0] > 0.2F && out1[0] < -0.2F);
         }
 
-        // 9. Shared final driver output publication gate (finalizeDriverOutputPublication):
+        // 8. Shared final driver output publication gate (finalizeDriverOutputPublication):
         //    simulated queued nonzero samples emitted by PortAudio's buffer processor without
         //    any fresh plugin callback (e.g. requested 192 frames on fixed 128-frame driver).
         {

@@ -124,6 +124,23 @@ get_target_property(fixture_sources SoundorHostFixtures SOURCES)
 list(FILTER fixture_sources INCLUDE REGEX "public\\.sdk")
 set_source_files_properties(${fixture_sources} PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
+if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
+  add_executable(soundor_vst3_host_live_test
+    asio/LiveProcessTests.cpp
+    ../src/LiveProcess.cpp
+    ../src/Plugin.cpp
+    ../src/Bundle.cpp
+    ../src/EventLoopWindows.cpp
+    ../src/HostContext.cpp
+    ../src/Ipc.cpp
+    ../src/Json.cpp)
+  target_include_directories(soundor_vst3_host_live_test PRIVATE ../src)
+  target_link_libraries(soundor_vst3_host_live_test PRIVATE soundor_vst3_sdk_hosting user32 gdi32)
+  soundor_vst3_host_warnings(soundor_vst3_host_live_test)
+  add_dependencies(soundor_vst3_host_live_test SoundorHostFixtures)
+  add_test(NAME soundor_vst3_host_live_test COMMAND soundor_vst3_host_live_test "${bundle}")
+endif()
+
 if(UNIX AND NOT APPLE)
   add_executable(soundor_vst3_host_window_test window/X11Window.cpp)
   target_link_libraries(soundor_vst3_host_window_test PRIVATE X11::X11 X11::Xtst X11::Xext)
