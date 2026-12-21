@@ -17,6 +17,8 @@ namespace soundor::vst3host
         int inputs;
         int outputs;
         int rate;
+        std::string label;
+        std::string unavailable;
     };
 
     std::vector<AlsaDevice> alsaDevices();
@@ -38,7 +40,8 @@ namespace soundor::vst3host
         int outputs = 0;
         unsigned long captureBuffer = 0;
         unsigned long buffer = 0;
-        bool linked = false;
+        std::atomic<bool> linked { false };
+        std::atomic<bool> running { false };
         std::atomic<bool> realtime { false };
         std::atomic<unsigned> inputErrors { 0 }, outputErrors { 0 };
         std::atomic<float> load { 0 };

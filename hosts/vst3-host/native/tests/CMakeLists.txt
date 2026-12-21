@@ -168,7 +168,7 @@ if((WIN32 AND SOUNDOR_VST3_HOST_ASIO) OR SOUNDOR_NATIVE_PLAYER)
     target_link_libraries(soundor_test_pcm PRIVATE ALSA::ALSA)
     add_dependencies(soundor_vst3_host_live_test soundor_test_pcm)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test-pcm.conf"
-      CONTENT "pcm_type.soundor_test { lib \"$<TARGET_FILE:soundor_test_pcm>\" }\npcm.soundor_test { type soundor_test hint { show on description \"Virtual duplex\" } }\n")
+      CONTENT "pcm_type.soundor_test { lib \"$<TARGET_FILE:soundor_test_pcm>\" }\npcm.soundor_test { type soundor_test hint { show on description \"Virtual duplex\" } }\npcm.soundor_usb { type soundor_test hint { show on description \"USB Interface\" } }\n")
     add_test(NAME soundor_vst3_host_alsa_test COMMAND soundor_vst3_host_live_test "${bundle}"
       "${CMAKE_CURRENT_BINARY_DIR}/routing.json")
     set_tests_properties(soundor_vst3_host_alsa_test PROPERTIES

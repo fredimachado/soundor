@@ -37,8 +37,9 @@ while live audio is running and the transport is playing.
 
 ## CoreAudio and ALSA live players
 
-The Linux player uses libasound directly. Choose a duplex `hw:` PCM for
-direct hardware access. Software PCMs such as `default` may add buffering.
+The Linux player uses libasound directly. Choose the card name followed by
+`hw:CARD=…,DEV=…` for direct hardware access. Busy interfaces stay visible.
+Close applications holding the interface and refresh the list. Software PCMs such as `default` may add buffering.
 If an earlier build saved a different device name, select the device again.
 The player prefers 48 kHz, then 44.1 kHz, from rates supported in both directions.
 It supports interleaved float and signed 16-, 24- and 32-bit PCM.
@@ -48,6 +49,9 @@ period size, capture and playback buffer capacities in frames, whether ALSA
 linked the streams and whether the audio thread obtained real-time priority.
 The VST3 processes one negotiated period at a time. On a buffer error the
 worker stops both streams, primes playback with silence and restarts the pair.
+If linked startup fails it tries starting capture first, then starts playback
+with the first processed block queued. Persistent errors identify the failing
+operation and report separate error counts.
 
 The panel counts input and output buffer errors separately.
 Audio load estimates the fraction of real time used for processing. Skipped

@@ -65,13 +65,18 @@ try
 #if defined(__linux__)
     if (argc == 3)
     {
-        // The CTest environment supplies one named, hardware-free ALSA PCM.
+        // CTest supplies both a packed stereo PCM and a multichannel USB-style PCM.
         const std::filesystem::path file(argv[2]);
         const auto devices = alsaDevices();
-        require(devices.size() == 1 && devices[0].name == "soundor_test", "virtual PCM discovery failed");
+        require(devices.size() == 2, "virtual PCM discovery failed");
+        for (const auto& device : devices)
         {
+            const bool usb = device.name == "soundor_usb";
+            require(usb || device.name == "soundor_test", "unexpected PCM");
+            require(! usb || device.label == "USB Interface (soundor_usb)", "missing PCM label");
             std::atomic<unsigned> calls { 0 };
-            AlsaStream transport(devices.front(), 2, 2, 128, 3);
+            AlsaStream transport(device, 2, 2, 128, 3);
+            require(transport.inputs == 2 && transport.outputs == (usb ? 6 : 2), "wrong hardware channel count");
             require(transport.rate == 48000 && transport.frames == 128 && transport.buffer == 384
                         && transport.captureBuffer == 384,
                     "ALSA did not negotiate the requested timing");
@@ -90,13 +95,13 @@ try
                 transport.check();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            require(calls >= 64 && transport.inputErrors >= 1 && transport.outputErrors >= 1,
+            require(calls >= 64 && transport.inputErrors >= 1 && transport.outputErrors >= (usb ? 2U : 1U),
                     "ALSA did not resume after capture and playback xruns");
         }
         for (int periods : { 2, 3, 4 })
         {
             const bool stereo = periods == 4;
-            AudioSettings saved { .driver = "soundor_test",
+            AudioSettings saved { .driver = periods == 3 ? "soundor_usb" : "soundor_test",
                                   .input = stereo ? 1 : 2,
                                   .frames = stereo ? 256 : 128,
                                   .stereoInput = stereo,

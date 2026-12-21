@@ -65,8 +65,11 @@ namespace soundor::vst3host
             if (const auto* settings = std::get_if<AudioSettings>(&saved))
             {
                 draft_ = *settings;
-                if (selected())
-                    command_ = Command::start;
+                if (const auto* device = selected())
+                {
+                    if (device->unavailable.empty())
+                        command_ = Command::start;
+                }
                 else
                     message_ = "Saved interface unavailable. Choose a device or refresh.";
             }
@@ -105,7 +108,9 @@ namespace soundor::vst3host
                                  .name = device->name,
                                  .inputs = std::min(device->maxInputChannels, 1024),
                                  .outputs = std::min(device->maxOutputChannels, 1024),
-                                 .rate = device->defaultSampleRate });
+                                 .rate = device->defaultSampleRate,
+                                 .label = device->name,
+                                 .unavailable = {} });
         }
 #else
         devices_ = alsaDevices();
@@ -113,7 +118,11 @@ namespace soundor::vst3host
         if (devices_.empty())
             message_ = "No interface with input and stereo output. Connect an interface and refresh.";
         else if (draft_.driver.empty())
-            draft_.driver = devices_.front().name;
+        {
+            const auto available = std::find_if(devices_.begin(), devices_.end(),
+                                                [](const Device& device) { return device.unavailable.empty(); });
+            draft_.driver = available == devices_.end() ? devices_.front().name : available->name;
+        }
     }
 
     const NativeAudio::Device* NativeAudio::selected() const
@@ -159,6 +168,8 @@ namespace soundor::vst3host
         const auto* device = selected();
         if (! device)
             throw std::runtime_error("Select a uniquely named interface.");
+        if (! device->unavailable.empty())
+            throw std::runtime_error(device->unavailable);
         const int lastInput = draft_.input + (draft_.stereoInput ? 1 : 0);
         if (lastInput > device->inputs || draft_.firstOutput >= device->outputs)
             throw std::runtime_error("Choose available input and output channels.");
@@ -224,9 +235,9 @@ namespace soundor::vst3host
                       (info->inputLatency + info->outputLatency) * 1000);
         requireAudio(Pa_StartStream(stream_));
 #else
-        std::snprintf(status, sizeof status, "%d Hz / %d frames per period\nBuffer: %lu in / %lu out\n%s",
-                      stream_->rate, stream_->frames, stream_->captureBuffer, stream_->buffer,
-                      stream_->linked ? "Linked duplex" : "Unlinked duplex");
+        std::snprintf(status, sizeof status,
+                      "%d Hz / %d frames per period\nBuffer: %lu in / %lu out\nPCM: %d in / %d out", stream_->rate,
+                      stream_->frames, stream_->captureBuffer, stream_->buffer, stream_->inputs, stream_->outputs);
         stream_->start([this](const float* const* in, float** out, size_t frames)
                        { return processBlock(in, out, frames); });
 #endif
@@ -321,6 +332,13 @@ namespace soundor::vst3host
                 throw std::runtime_error("Stream stopped. Check the interface and try again.");
 #else
             stream_->check();
+            // A processed block alone does not mean playback has started.
+            if (! stream_->running)
+            {
+                if (now - progress_ > std::chrono::seconds(3))
+                    throw std::runtime_error("ALSA startup timed out. Check the interface and refresh.");
+                return;
+            }
 #endif
             if (blocks != lastBlocks_)
             {
@@ -375,12 +393,16 @@ namespace soundor::vst3host
         ImGui::TextUnformatted(backend);
         ImGui::Spacing();
         ImGui::TextUnformatted("Audio interface");
-        if (picker_.begin("##device", draft_.driver.empty() ? "Select interface" : draft_.driver.c_str()))
+        const auto* current = selected();
+        const auto* preview = current                 ? current->label.c_str()
+                              : draft_.driver.empty() ? "Select interface"
+                                                      : draft_.driver.c_str();
+        if (picker_.begin("##device", preview))
         {
             for (const auto& device : devices_)
             {
                 ImGui::PushID(device.index);
-                if (picker_.item(device.name.c_str(), device.name == draft_.driver) && device.name != draft_.driver)
+                if (picker_.item(device.label.c_str(), device.name == draft_.driver) && device.name != draft_.driver)
                 {
                     draft_.driver = device.name;
                     draft_.input = 1;
@@ -392,7 +414,9 @@ namespace soundor::vst3host
             picker_.end();
         }
         const auto* device = selected();
-        if (device)
+        if (device && ! device->unavailable.empty())
+            ImGui::TextWrapped("%s", device->unavailable.c_str());
+        else if (device)
         {
             ImGui::TextUnformatted("Input");
             if (picker_.begin("##in", channels(draft_.input, draft_.stereoInput).c_str()))
@@ -431,7 +455,7 @@ namespace soundor::vst3host
 #endif
         }
         ImGui::Spacing();
-        ImGui::BeginDisabled(! device || command_ == Command::permission);
+        ImGui::BeginDisabled(! device || ! device->unavailable.empty() || command_ == Command::permission);
         if (ImGui::Button(stream_ ? "Apply" : "Start audio"))
             command_ = Command::start;
         ImGui::EndDisabled();
@@ -454,6 +478,7 @@ namespace soundor::vst3host
             ImGui::Text("Buffer errors: %u in / %u out", inputErrors_.load(), outputErrors_.load());
             ImGui::Text("Audio load: %.0f%%", Pa_GetStreamCpuLoad(stream_) * 100);
 #else
+            ImGui::TextUnformatted(stream_->linked ? "Linked duplex" : "Unlinked duplex");
             ImGui::Text("Buffer errors: %u in / %u out", stream_->inputErrors.load(), stream_->outputErrors.load());
             ImGui::Text("Audio load: %.0f%%", static_cast<double>(stream_->load.load()) * 100);
             ImGui::TextUnformatted(stream_->realtime ? "Real-time scheduling" : "Normal scheduling");

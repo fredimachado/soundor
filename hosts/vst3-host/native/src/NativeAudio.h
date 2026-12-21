@@ -42,6 +42,8 @@ namespace soundor::vst3host
             int inputs;
             int outputs;
             double rate;
+            std::string label;
+            std::string unavailable;
         };
 #else
         using Device = AlsaDevice;

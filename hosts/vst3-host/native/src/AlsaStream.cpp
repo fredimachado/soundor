@@ -12,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace soundor::vst3host
 {
@@ -163,43 +164,98 @@ namespace soundor::vst3host
     std::vector<AlsaDevice> alsaDevices()
     {
         std::vector<AlsaDevice> devices;
-        void** hints = nullptr;
-        require(snd_device_name_hint(-1, "pcm", &hints), "List ALSA devices");
-        const std::unique_ptr<void*, decltype(&snd_device_name_free_hint)> guard(hints, snd_device_name_free_hint);
-        snd_pcm_hw_params_t *in, *out;
-        snd_pcm_hw_params_alloca(&in);
-        snd_pcm_hw_params_alloca(&out);
-        for (auto** hint = hints; hint && *hint; ++hint)
+        const auto add = [&](const std::string& id, const std::string& title, bool hardware)
         {
-            const std::unique_ptr<char, decltype(&std::free)> name(snd_device_name_get_hint(*hint, "NAME"), std::free);
-            if (! name || ! *name || std::strcmp(name.get(), "null") == 0)
-                continue;
-            const std::string id(name.get());
             if (std::any_of(devices.begin(), devices.end(), [&](const auto& device) { return device.name == id; }))
-                continue;
+                return;
+            AlsaDevice device { static_cast<int>(devices.size()),
+                                id,
+                                0,
+                                0,
+                                0,
+                                title.empty() || title == id ? id : title + " (" + id + ")",
+                                {} };
             try
             {
                 auto input = openPcm(id, SND_PCM_STREAM_CAPTURE);
                 auto output = openPcm(id, SND_PCM_STREAM_PLAYBACK);
+                snd_pcm_hw_params_t *in, *out;
+                snd_pcm_hw_params_alloca(&in);
+                snd_pcm_hw_params_alloca(&out);
                 constrain(input.get(), in);
                 constrain(output.get(), out);
-                const int inputs = maxChannels(in);
-                const int outputs = maxChannels(out);
-                if (inputs < 1 || outputs < 2)
-                    continue;
+                device.inputs = maxChannels(in);
+                device.outputs = maxChannels(out);
+                if (device.inputs < 1 || device.outputs < 2)
+                    return;
                 for (unsigned rate : { 48000U, 44100U, 96000U, 88200U, 192000U, 176400U, 32000U })
                     if (snd_pcm_hw_params_test_rate(input.get(), in, rate, 0) == 0
                         && snd_pcm_hw_params_test_rate(output.get(), out, rate, 0) == 0)
                     {
-                        devices.push_back(
-                            { static_cast<int>(devices.size()), id, inputs, outputs, static_cast<int>(rate) });
+                        device.rate = static_cast<int>(rate);
                         break;
                     }
+                if (! device.rate)
+                    throw std::runtime_error("No supported duplex sample rate.");
             }
-            catch (const std::runtime_error&)
+            catch (const std::runtime_error& error)
             {
-                // ALSA lists busy devices and one-way PCMs as well as duplex ones.
+                if (! hardware)
+                    return;
+                device.unavailable = std::string(error.what()) + ". Close other audio apps and refresh.";
+                device.label += " [unavailable]";
             }
+            devices.push_back(std::move(device));
+        };
+
+        // Hardware is not guaranteed to have a name hint. Enumerate controls
+        // independently so that an exclusive open elsewhere cannot hide a card.
+        snd_ctl_card_info_t* info;
+        snd_ctl_card_info_alloca(&info);
+        snd_pcm_info_t* pcm;
+        snd_pcm_info_alloca(&pcm);
+        int card = -1;
+        while (snd_card_next(&card) >= 0 && card >= 0)
+        {
+            snd_ctl_t* raw = nullptr;
+            const std::string ctl = "hw:" + std::to_string(card);
+            if (snd_ctl_open(&raw, ctl.c_str(), SND_CTL_NONBLOCK) < 0)
+                continue;
+            const std::unique_ptr<snd_ctl_t, decltype(&snd_ctl_close)> handle(raw, snd_ctl_close);
+            if (snd_ctl_card_info(raw, info) < 0)
+                continue;
+            int number = -1;
+            while (snd_ctl_pcm_next_device(raw, &number) >= 0 && number >= 0)
+            {
+                snd_pcm_info_set_device(pcm, static_cast<unsigned>(number));
+                snd_pcm_info_set_subdevice(pcm, 0);
+                snd_pcm_info_set_stream(pcm, SND_PCM_STREAM_CAPTURE);
+                if (snd_ctl_pcm_info(raw, pcm) < 0)
+                    continue;
+                snd_pcm_info_set_stream(pcm, SND_PCM_STREAM_PLAYBACK);
+                if (snd_ctl_pcm_info(raw, pcm) < 0)
+                    continue;
+                const std::string id =
+                    std::string("hw:CARD=") + snd_ctl_card_info_get_id(info) + ",DEV=" + std::to_string(number);
+                add(id, snd_ctl_card_info_get_name(info), true);
+            }
+        }
+
+        // Keep configured and software PCMs available after the physical cards.
+        void** hints = nullptr;
+        if (snd_device_name_hint(-1, "pcm", &hints) < 0)
+            return devices;
+        const std::unique_ptr<void*, decltype(&snd_device_name_free_hint)> guard(hints, snd_device_name_free_hint);
+        for (auto** hint = hints; hint && *hint; ++hint)
+        {
+            using Text = std::unique_ptr<char, decltype(&std::free)>;
+            const Text name(snd_device_name_get_hint(*hint, "NAME"), std::free);
+            if (! name || ! *name || std::strcmp(name.get(), "null") == 0)
+                continue;
+            const Text description(snd_device_name_get_hint(*hint, "DESC"), std::free);
+            std::string title = description ? description.get() : "";
+            title = title.substr(0, title.find('\n'));
+            add(name.get(), title, false);
         }
         return devices;
     }
@@ -250,18 +306,29 @@ namespace soundor::vst3host
                 snd_pcm_drop(output.handle.get());
         }
 
-        int prime() noexcept
+        // Only the worker writes this. A terminal error publishes it to check().
+        const char* operation = "prepare capture";
+        bool capturing = false;
+
+        int prime(bool full) noexcept
         {
+            capturing = true;
+            operation = "prepare capture";
             int result = snd_pcm_prepare(input.handle.get());
             if (result < 0)
                 return result;
+            capturing = false;
+            operation = "prepare playback";
             if (! owner.linked && (result = snd_pcm_prepare(output.handle.get())) < 0)
                 return result;
             std::fill(output.data.begin(), output.data.end(), 0);
             const size_t frames = static_cast<size_t>(owner.frames);
-            // Capture takes one period before the first block can be rendered.
-            // Leave at least one more queued while the effect processes it.
-            size_t remaining = std::max(2 * frames, owner.buffer - frames);
+            // A linked pair starts together. For independent PCMs reserve the
+            // last period for the first rendered input before starting output.
+            size_t remaining = full ? owner.buffer : std::max(2 * frames, owner.buffer - frames);
+            if (! owner.linked)
+                remaining -= frames;
+            operation = "prime playback";
             while (remaining > 0)
             {
                 const auto part = std::min(remaining, frames);
@@ -269,56 +336,77 @@ namespace soundor::vst3host
                     return result;
                 remaining -= part;
             }
-            if ((result = snd_pcm_start(input.handle.get())) < 0)
+            capturing = true;
+            operation = owner.linked ? "start linked duplex" : "start capture";
+            return snd_pcm_start(input.handle.get());
+        }
+
+        int block(bool first) noexcept
+        {
+            using Clock = std::chrono::steady_clock;
+            const auto frames = static_cast<size_t>(owner.frames);
+            operation = "read capture";
+            capturing = true;
+            int result = transfer(input, frames);
+            if (result < 0)
                 return result;
-            return owner.linked ? 0 : snd_pcm_start(output.handle.get());
+            const auto start = Clock::now();
+            operation = "process plug-in";
+            input.convert(frames, true);
+            if (! process(input.planes.data(), output.planes.data(), frames))
+                return -EIO;
+            output.convert(frames, false);
+            const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+            const auto fraction = static_cast<float>(elapsed * owner.rate / owner.frames);
+            owner.load.store(0.9F * owner.load.load(std::memory_order_relaxed) + 0.1F * fraction,
+                             std::memory_order_relaxed);
+            capturing = false;
+            operation = "write playback";
+            result = transfer(output, frames);
+            if (result < 0 || ! first || owner.linked)
+                return result;
+            operation = "start playback";
+            return snd_pcm_start(output.handle.get());
         }
 
         void run() noexcept
         {
-            using Clock = std::chrono::steady_clock;
             sched_param priority {};
             priority.sched_priority = 1;
             owner.realtime = pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority) == 0;
-            const auto frames = static_cast<size_t>(owner.frames);
-            int failures = 0;
-            int result = prime();
-            while (result >= 0 && ! stopping.load(std::memory_order_relaxed))
+            unsigned failures = 0;
+            int result = 0;
+            while (! stopping.load(std::memory_order_relaxed))
             {
-                result = transfer(input, frames);
-                const bool reading = result < 0;
-                if (! reading)
+                // A USB stream can overrun even during prepare/start. Keep
+                // those errors inside the same bounded recovery as normal I/O.
+                result = prime(failures >= 2);
+                unsigned good = 0;
+                while (result >= 0 && ! stopping.load(std::memory_order_relaxed))
                 {
-                    const auto start = Clock::now();
-                    input.convert(frames, true);
-                    if (! process(input.planes.data(), output.planes.data(), frames))
+                    result = block(good == 0);
+                    if (result >= 0 && good < 8)
                     {
-                        result = -EIO;
-                        break;
+                        ++good;
+                        if (good == 8)
+                        {
+                            failures = 0;
+                            owner.running = true;
+                        }
                     }
-                    output.convert(frames, false);
-                    const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-                    const auto fraction = static_cast<float>(elapsed * owner.rate / owner.frames);
-                    owner.load.store(0.9F * owner.load.load(std::memory_order_relaxed) + 0.1F * fraction,
-                                     std::memory_order_relaxed);
-                    result = transfer(output, frames);
                 }
-                if (result == -EPIPE || result == -ESTRPIPE)
-                {
-                    // A linked xrun can stop both PCMs. Count the failing call
-                    // once and reset the pair without recreating the plug-in.
-                    (reading ? owner.inputErrors : owner.outputErrors).fetch_add(1, std::memory_order_relaxed);
-                    if (++failures > 8)
-                        break;
-                    drop();
-                    result = prime();
-                }
-                else if (result == 0)
-                    failures = 0;
+                drop();
+                if (stopping || (result != -EPIPE && result != -ESTRPIPE))
+                    break;
+                (capturing ? owner.inputErrors : owner.outputErrors).fetch_add(1, std::memory_order_relaxed);
+                if (++failures > 8)
+                    break;
+                if (good < 8 && owner.linked && snd_pcm_unlink(input.handle.get()) == 0)
+                    owner.linked = false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-            drop();
             if (! stopping)
-                error = result;
+                error.store(result, std::memory_order_release);
         }
     };
 
@@ -329,6 +417,10 @@ namespace soundor::vst3host
         state_->output.configure(*this, minOutputs, periods, false);
         inputs = state_->input.channels;
         outputs = state_->output.channels;
+        // hw_params prepares the PCMs and can already arm USB endpoints.
+        // Keep them stopped while the effect is being configured. The worker
+        // prepares them again immediately before priming playback.
+        state_->drop();
         linked = snd_pcm_link(state_->input.handle.get(), state_->output.handle.get()) == 0;
     }
 
@@ -351,6 +443,10 @@ namespace soundor::vst3host
 
     void AlsaStream::check() const
     {
-        require(state_->error.load(), "ALSA stream stopped");
+        const int error = state_->error.load(std::memory_order_acquire);
+        if (error < 0)
+            throw std::runtime_error(std::string("ALSA: ") + state_->operation + ": " + snd_strerror(error) + " ("
+                                     + std::to_string(frames) + " frames, " + std::to_string(inputErrors.load())
+                                     + " in / " + std::to_string(outputErrors.load()) + " out errors)");
     }
 } // namespace soundor::vst3host
