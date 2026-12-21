@@ -19,6 +19,11 @@ namespace soundor::vst3host
     public:
         PluginSession(const std::filesystem::path& directory, std::string classId);
 
+        [[nodiscard]] std::filesystem::path editorSizePath() const
+        {
+            return path_.parent_path() / (classId_ + ".zoom");
+        }
+
         // Called once on a fresh instance, before opening its editor or starting audio.
         // A rejected controller can leave a partially restored component. In that case
         // only a fresh instance is safe to play. Failure to recreate must abort startup.

@@ -616,6 +616,10 @@ namespace
         CHECK(reopened.restores == restores);
     }
 
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+    void testToolbar(const std::filesystem::path& root);
+#endif
+
     void testSettingsFile()
     {
         const auto root = createPrivateTempDir();
@@ -638,6 +642,9 @@ namespace
         } cleanup { .dir = root };
 
         testPluginSession(root / "sessions");
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+        testToolbar(root / "zoom");
+#endif
         const auto file = root / "Centish" / "asio-v1.json";
 
         // Missing file returns Missing
@@ -1623,7 +1630,7 @@ namespace
     }
 
 #if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
-    void testToolbar()
+    void testToolbar(const std::filesystem::path& root)
     {
         FakeAsioEnv env;
         AsioSessionController controller(env.makeHooks());
@@ -1638,7 +1645,14 @@ namespace
         CHECK((bare->windowSize() == std::pair { 480, 240 }));
         bare.reset();
 
-        auto editor = createAsioEditor(*loop, "Toolbar", 480, 240, {}, error, &monitor, controller);
+        const PluginSession first(root, "11223344556677889900AABBCCDDEEFF");
+        const PluginSession other(root, "11223344556677889900AABBCCDDEE00");
+        const auto path = first.editorSizePath();
+        CHECK(readAsioEditorSize(path) == 100);
+        std::unique_ptr<EditorWindow> editor;
+        EditorWindow::Callbacks callbacks;
+        callbacks.resized = [&](int w, int h) { editor->setContentSize(w, h); };
+        editor = createAsioEditor(*loop, "Toolbar", 480, 240, std::move(callbacks), error, &monitor, controller, path);
         CHECK(editor != nullptr);
         if (! editor)
             return;
@@ -1659,6 +1673,21 @@ namespace
             CHECK(strip.bottom == content.top);
             CHECK(content.left >= strip.left && content.right <= strip.right);
         }
+
+        // Fixed views, invalid percentages and rejected sizes leave the preference alone.
+        SendMessageW(bar, WM_COMMAND, 75, 0);
+        CHECK(! std::filesystem::exists(path));
+        editor->setResizable(true);
+        editor->setEditorMaximum(480, 240);
+        SendMessageW(bar, WM_COMMAND, 75, 0);
+        CHECK((editor->windowSize() == std::pair { 360, 180 }));
+        CHECK(readAsioEditorSize(path) == 75);
+        CHECK(readAsioEditorSize(other.editorSizePath()) == 100);
+        SendMessageW(bar, WM_COMMAND, 125, 0);
+        SendMessageW(bar, WM_COMMAND, 82, 0);
+        CHECK(readAsioEditorSize(path) == 75);
+        writeFileAtomically(path, "750000");
+        CHECK(readAsioEditorSize(path) == 100);
 
         const auto mute = FindWindowExW(bar, nullptr, L"BUTTON", L"Mute");
         const auto slider = FindWindowExW(bar, nullptr, TRACKBAR_CLASSW, nullptr);
@@ -3345,9 +3374,6 @@ int main()
         testSettingsFile();
         testRender();
         testMonitor();
-#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
-        testToolbar();
-#endif
         testSessionShutdown();
         testRestart();
         testRecovery();

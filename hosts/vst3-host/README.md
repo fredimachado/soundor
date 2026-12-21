@@ -107,6 +107,14 @@ available from the window menu in both modes.
 - **IN** shows the selected input peak. **OUT** shows the higher of the two
   outputs after monitor gain. Each segment represents 3 dB. The red indicator
   holds for about one second after a peak reaches full scale.
+- **Size** scales the editor and toolbar together from 75% to 300% for
+  resizable plugins. The host disables sizes outside the plugin limits or
+  current display's work area. With `--asio-settings`, the host saves your
+  selection immediately in a separate `<VST3 class ID>.zoom` file beside the
+  plugin session. If the saved size is too large on another display, the
+  host uses a smaller available size without replacing your preference.
+  Manual window drags leave it unchanged. Bare editors and positional
+  `--asio` launches bypass size recall.
 - **Volume** starts at 55% and ranges from silence to unity gain. **Mute**
   silences the output while processing and input metering continue. Unmuting
   ramps back to the selected level. These host controls survive audio settings

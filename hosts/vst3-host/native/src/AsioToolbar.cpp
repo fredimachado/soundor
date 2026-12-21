@@ -1,6 +1,7 @@
 #include "AsioToolbar.h"
 
 #include "AsioSettingsDialog.h"
+#include "SessionStorage.h"
 
 // clang-format off
 #include <commctrl.h>
@@ -9,12 +10,18 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cwchar>
+#include <fstream>
+#include <ranges>
 
 namespace soundor::vst3host
 {
     namespace
     {
+        constexpr std::array sizes { 75, 100, 125, 150, 175, 200, 250, 300 };
+        constexpr int wideThreshold = 860;
+
         constexpr COLORREF background = RGB(26, 30, 36);
         constexpr COLORREF primary = RGB(240, 244, 248);
         constexpr COLORREF secondary = RGB(173, 186, 202);
@@ -58,8 +65,8 @@ namespace soundor::vst3host
         class ToolbarEditor final : public EditorWindow
         {
         public:
-            ToolbarEditor(AsioMonitor& monitor, const AsioSessionController& controller)
-                : monitor_(monitor), controller_(controller)
+            ToolbarEditor(AsioMonitor& monitor, const AsioSessionController& controller, std::filesystem::path zoomPath)
+                : monitor_(monitor), controller_(controller), zoomPath_(std::move(zoomPath))
             {
             }
 
@@ -73,11 +80,11 @@ namespace soundor::vst3host
             bool initialize(EventLoop& loop, const std::string& title, int width, int height, Callbacks callbacks,
                             std::string& error)
             {
-                auto resized = std::move(callbacks.resized);
-                callbacks.resized = [this, resized](int w, int h)
+                resize_ = std::move(callbacks.resized);
+                callbacks.resized = [this](int w, int h)
                 {
-                    if (shell_ && resized)
-                        resized(w, std::max(1, h - stripHeight(w)));
+                    if (shell_ && resize_)
+                        resize_(w, std::max(1, h - stripHeight(w)));
                 };
                 shell_ = EditorWindow::create(loop, title, width, height, std::move(callbacks), error);
                 if (! shell_ || ! shell_->parentHandle())
@@ -108,14 +115,17 @@ namespace soundor::vst3host
                 constexpr DWORD button = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
                 settings_ = CreateWindowExW(0, L"BUTTON", L"Audio Settings", button, 0, 0, 1, 1, bar_, nullptr,
                                             instance, nullptr);
+                size_ = CreateWindowExW(0, L"BUTTON", L"Size", button, 0, 0, 1, 1, bar_, nullptr, instance, nullptr);
                 mute_ = CreateWindowExW(0, L"BUTTON", L"Mute", button, 0, 0, 1, 1, bar_, nullptr, instance, nullptr);
                 slider_ = CreateWindowExW(0, TRACKBAR_CLASSW, L"Volume",
                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH, 0, 0, 1,
                                           1, bar_, nullptr, instance, nullptr);
-                if (! settings_ || ! mute_ || ! slider_)
+                if (! settings_ || ! mute_ || ! slider_ || ! size_)
                     return false;
                 SendMessageW(slider_, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
                 SendMessageW(slider_, TBM_SETPOS, TRUE, monitor_.volume.load());
+                base_ = { width, height };
+                baseScale_ = scale();
                 setContentSize(width, height);
                 return SetTimer(bar_, 1, 33, nullptr) != 0;
             }
@@ -123,8 +133,32 @@ namespace soundor::vst3host
             [[nodiscard]] const char* platformType() const override { return shell_->platformType(); }
             [[nodiscard]] void* parentHandle() const override { return view_; }
             [[nodiscard]] double scale() const override { return shell_->scale(); }
-            void show() override { shell_->show(); }
-            void setResizable(bool resizable) override { shell_->setResizable(resizable); }
+            void show() override
+            {
+                base_ = windowSize();
+                baseScale_ = scale();
+                if (resizable_ && resize_)
+                {
+                    const int requested = readAsioEditorSize(zoomPath_);
+                    for (const int candidate : std::views::reverse(sizes))
+                    {
+                        if (candidate <= requested && fits(candidate))
+                        {
+                            applySize(candidate, false);
+                            break;
+                        }
+                    }
+                }
+                shell_->show();
+            }
+            void setResizable(bool resizable) override
+            {
+                resizable_ = resizable;
+                EnableWindow(size_, resizable);
+                shell_->setResizable(resizable);
+            }
+            void setEditorMinimum(int width, int height) override { minimum_ = { width, height }; }
+            void setEditorMaximum(int width, int height) override { maximum_ = { width, height }; }
             [[nodiscard]] std::pair<int, int> windowSize() const override
             {
                 RECT rect {};
@@ -134,7 +168,10 @@ namespace soundor::vst3host
 
             void setContentSize(int width, int height) override
             {
-                dpiScale_ = scale();
+                dpiScale_ = scale() * zoom_ / 100.0;
+                wchar_t label[24] {};
+                std::swprintf(label, 24, L"Size %d%%", zoom_);
+                SetWindowTextW(size_, dimensions(zoom_) == Size { width, height } ? label : L"Size");
                 const int w = std::max(width, px(400));
                 const int h = stripHeight(w);
                 const bool compact = narrow(w);
@@ -152,8 +189,9 @@ namespace soundor::vst3host
                                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
                 }
                 const int y = h - px(27);
-                muteX_ = w - px(compact ? 88 : 216);
+                muteX_ = w - px(compact ? 88 : 314);
                 sliderX_ = compact ? (w >= px(490) ? px(218) : px(157)) : std::max(px(382), muteX_ - px(218));
+                MoveWindow(size_, w - px(230), px(11), px(90), px(32), TRUE);
                 MoveWindow(settings_, w - px(132), px(11), px(120), px(32), TRUE);
                 MoveWindow(mute_, muteX_, y - px(16), px(76), px(32), TRUE);
                 SendMessageW(slider_, TBM_SETTHUMBLENGTH, px(20), 0);
@@ -163,8 +201,94 @@ namespace soundor::vst3host
 
         private:
             [[nodiscard]] int px(int units) const { return static_cast<int>(std::lround(dpiScale_ * units)); }
-            [[nodiscard]] bool narrow(int width) const { return width < px(770); }
+            [[nodiscard]] bool narrow(int width) const { return width < px(wideThreshold); }
             [[nodiscard]] int stripHeight(int width) const { return px(narrow(width) ? 104 : 54); }
+
+            // Base dimensions are the plugin's attached size, at the original
+            // monitor density. Avoid accumulating rounding across presets.
+            using Size = std::pair<int, int>;
+            [[nodiscard]] Size dimensions(int percent) const
+            {
+                const double ratio = scale() / baseScale_ * percent / 100.0;
+                return { static_cast<int>(std::lround(base_.first * ratio)),
+                         static_cast<int>(std::lround(base_.second * ratio)) };
+            }
+
+            [[nodiscard]] RECT workArea() const
+            {
+                MONITORINFO info {};
+                info.cbSize = sizeof info;
+                GetMonitorInfoW(MonitorFromWindow(GetParent(bar_), MONITOR_DEFAULTTONEAREST), &info);
+                return info.rcWork;
+            }
+
+            [[nodiscard]] bool fits(int percent) const
+            {
+                const auto [width, height] = dimensions(percent);
+                if (width < minimum_.first || height < minimum_.second || width > maximum_.first
+                    || height > maximum_.second)
+                    return false;
+                const double factor = scale() * percent / 100.0;
+                const int w = std::max(width, static_cast<int>(std::lround(400 * factor)));
+                const int h =
+                    height
+                    + static_cast<int>(std::lround((w < std::lround(wideThreshold * factor) ? 104 : 54) * factor));
+                RECT outer {};
+                GetWindowRect(GetParent(bar_), &outer);
+                const auto [cw, ch] = shell_->windowSize();
+                const auto area = workArea();
+                return w + outer.right - outer.left - cw <= area.right - area.left
+                       && h + outer.bottom - outer.top - ch <= area.bottom - area.top;
+            }
+
+            void applySize(int percent, bool save)
+            {
+                if (! resizable_ || ! resize_ || ! std::ranges::binary_search(sizes, percent) || ! fits(percent))
+                    return;
+                const auto [width, height] = dimensions(percent);
+                zoom_ = percent;
+                // This is the same constraint negotiation as a user resize.
+                resize_(width, height);
+                const auto owner = GetParent(bar_);
+                RECT bounds {};
+                GetWindowRect(owner, &bounds);
+                const auto area = workArea();
+                const auto x = std::max(area.left, std::min(bounds.left, area.right - (bounds.right - bounds.left)));
+                const auto y = std::max(area.top, std::min(bounds.top, area.bottom - (bounds.bottom - bounds.top)));
+                if (x != bounds.left || y != bounds.top)
+                    SetWindowPos(owner, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (save && ! zoomPath_.empty())
+                {
+                    try
+                    {
+                        writeFileAtomically(zoomPath_, std::to_string(percent));
+                    }
+                    catch (const std::exception& error)
+                    {
+                        std::fprintf(stderr, "soundor-vst3-host: could not save editor size: %s\n", error.what());
+                    }
+                }
+            }
+
+            void sizeMenu() const
+            {
+                HMENU menu = CreatePopupMenu();
+                if (! menu)
+                    return;
+                for (const auto percent : sizes)
+                {
+                    wchar_t label[12] {};
+                    std::swprintf(label, 12, L"%d%%", percent);
+                    const UINT flags =
+                        static_cast<UINT>(fits(percent) ? MF_ENABLED : MF_GRAYED)
+                        | static_cast<UINT>(windowSize() == dimensions(percent) ? MF_CHECKED : MF_UNCHECKED);
+                    AppendMenuW(menu, flags, static_cast<UINT_PTR>(percent), label);
+                }
+                RECT rect {};
+                GetWindowRect(size_, &rect);
+                TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, rect.left, rect.bottom, 0, bar_, nullptr);
+                DestroyMenu(menu);
+            }
 
             void text(HDC dc, std::wstring_view label, RECT rect, COLORREF color, UINT align = DT_LEFT) const
             {
@@ -254,8 +378,13 @@ namespace soundor::vst3host
                 RoundRect(dc, 0, 0, rect.right, rect.bottom, px(10), px(10));
                 SelectObject(dc, oldPen);
                 SelectObject(dc, oldBrush);
-                text(dc, mute ? (active ? L"Unmute" : L"Mute") : L"Audio Settings", rect,
-                     active || pressed ? background : primary, DT_CENTER);
+                wchar_t caption[32] {};
+                GetWindowTextW(item.hwndItem, caption, 32);
+                text(dc, caption, rect,
+                     (item.itemState & ODS_DISABLED) != 0 ? secondary
+                     : active || pressed                  ? background
+                                                          : primary,
+                     DT_CENTER);
                 if ((item.itemState & ODS_FOCUS) != 0)
                 {
                     InflateRect(&rect, -px(3), -px(3));
@@ -271,6 +400,16 @@ namespace soundor::vst3host
                 switch (msg)
                 {
                     case WM_COMMAND:
+                        if (lp == 0 && HIWORD(wp) == 0)
+                        {
+                            self->applySize(LOWORD(wp), true);
+                            return 0;
+                        }
+                        if (HIWORD(wp) == BN_CLICKED && std::bit_cast<HWND>(lp) == self->size_)
+                        {
+                            self->sizeMenu();
+                            return 0;
+                        }
                         if (HIWORD(wp) == BN_CLICKED && std::bit_cast<HWND>(lp) == self->settings_)
                             PostMessageW(GetParent(hwnd), WM_SYSCOMMAND, kSysMenuAudioSettingsId, 0);
                         if (HIWORD(wp) == BN_CLICKED && std::bit_cast<HWND>(lp) == self->mute_)
@@ -389,6 +528,15 @@ namespace soundor::vst3host
             Meter output_;
             HWND view_ = nullptr;
             HWND bar_ = nullptr;
+            const std::filesystem::path zoomPath_;
+            std::function<void(int, int)> resize_;
+            Size base_;
+            Size minimum_ { 1, 1 };
+            Size maximum_ { std::numeric_limits<int>::max(), std::numeric_limits<int>::max() };
+            double baseScale_ = 1.0;
+            int zoom_ = 100;
+            bool resizable_ = false;
+            HWND size_ = nullptr;
             HWND settings_ = nullptr;
             HWND mute_ = nullptr;
             HWND slider_ = nullptr;
@@ -401,13 +549,28 @@ namespace soundor::vst3host
         };
     } // namespace
 
+    int readAsioEditorSize(const std::filesystem::path& path)
+    {
+        if (path.empty())
+            return 100;
+        std::ifstream file(path, std::ios::binary);
+        std::array<char, 4> bytes {};
+        file.read(bytes.data(), bytes.size());
+        const std::string_view value(bytes.data(), static_cast<size_t>(file.gcount()));
+        for (const auto percent : sizes)
+            if (value == std::to_string(percent))
+                return percent;
+        return 100;
+    }
+
     std::unique_ptr<EditorWindow> createAsioEditor(EventLoop& loop, const std::string& title, int width, int height,
                                                    EditorWindow::Callbacks callbacks, std::string& error,
-                                                   AsioMonitor* monitor, const AsioSessionController& controller)
+                                                   AsioMonitor* monitor, const AsioSessionController& controller,
+                                                   std::filesystem::path zoomPath)
     {
         if (! monitor)
             return EditorWindow::create(loop, title, width, height, std::move(callbacks), error);
-        auto editor = std::make_unique<ToolbarEditor>(*monitor, controller);
+        auto editor = std::make_unique<ToolbarEditor>(*monitor, controller, std::move(zoomPath));
         if (! editor->initialize(loop, title, width, height, std::move(callbacks), error))
         {
             error = "could not create the ASIO toolbar";

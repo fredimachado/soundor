@@ -544,9 +544,10 @@ namespace soundor::vst3host
                                                                 EditorWindow::Callbacks windowCallbacks,
                                                                 std::string& winError)
                                 {
-                                    auto window =
-                                        createAsioEditor(*loop, title, width, height, std::move(windowCallbacks),
-                                                         winError, monitor ? &*monitor : nullptr, *controller);
+                                    auto window = createAsioEditor(
+                                        *loop, title, width, height, std::move(windowCallbacks), winError,
+                                        monitor ? &*monitor : nullptr, *controller,
+                                        session ? session->editorSizePath() : std::filesystem::path {});
                                     if (window)
                                         editorHwnd = GetAncestor(static_cast<HWND>(window->parentHandle()), GA_ROOT);
                                     return window;
