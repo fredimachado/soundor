@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     Launches Centish (or another mono-to-stereo VST3 bundle) through the opt-in
-    Windows ASIO mode of soundor-vst3-host.
+    Windows ASIO mode of soundor-vst3-host, restoring saved ASIO settings unless
+    explicitly overridden on the command line.
 
 .EXAMPLE
     .\Play-Centish.ps1
@@ -16,10 +17,10 @@
 param(
     [string]$HostExe = (Join-Path $PSScriptRoot 'build\asio\bin\soundor-vst3-host.exe'),
     [string]$Plugin = 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3',
-    [string]$Driver = 'AXE IO ASIO',
+    [string]$Driver,
     [Alias('Channel')]
-    [int]$InputChannel = 2,
-    [int]$Frames = 128,
+    [int]$InputChannel,
+    [int]$Frames,
     [switch]$List
 )
 
@@ -45,5 +46,22 @@ if (-not (Test-Path -LiteralPath $Plugin)) {
     exit 1
 }
 
-& $HostExe --asio $Plugin $Driver $InputChannel $Frames
+$hostArgs = [System.Collections.Generic.List[string]]::new()
+$hostArgs.Add('--asio-settings')
+$hostArgs.Add($Plugin)
+
+if ($PSBoundParameters.ContainsKey('Driver')) {
+    $hostArgs.Add('--driver')
+    $hostArgs.Add($Driver)
+}
+if ($PSBoundParameters.ContainsKey('InputChannel')) {
+    $hostArgs.Add('--input')
+    $hostArgs.Add([string]$InputChannel)
+}
+if ($PSBoundParameters.ContainsKey('Frames')) {
+    $hostArgs.Add('--frames')
+    $hostArgs.Add([string]$Frames)
+}
+
+& $HostExe @hostArgs
 exit $LASTEXITCODE

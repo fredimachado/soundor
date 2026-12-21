@@ -65,11 +65,19 @@ Close other audio hosts first, then run from `hosts/vst3-host`:
 .\Play-Centish.ps1
 ```
 
-List installed ASIO drivers and override defaults (`-Plugin`, `-Driver`,
-`-InputChannel`, `-Frames`, `-HostExe`):
+`Play-Centish.ps1` launches `--asio-settings`, restoring the last confirmed
+working ASIO settings from `%LOCALAPPDATA%\Soundor\Centish\asio-v1.json`
+(defaulting to `AXE IO ASIO`, input `2`, output pair `1-2`, and `128` frames
+when the file is missing). Explicit CLI flags (`-Driver`, `-InputChannel` /
+`-Channel`, `-Frames`) override only the fields you pass without clobbering
+other saved values.
+
+List installed ASIO drivers or override individual fields (`-Plugin`,
+`-Driver`, `-InputChannel`, `-Frames`, `-HostExe`):
 
 ```powershell
 .\Play-Centish.ps1 -List
+.\Play-Centish.ps1 -Frames 64
 .\Play-Centish.ps1 -Driver 'AXE IO ASIO' -InputChannel 2 -Frames 64
 ```
 
@@ -77,8 +85,32 @@ Direct CLI invocations:
 
 ```powershell
 .\build\asio\bin\soundor-vst3-host.exe --asio-list
+.\build\asio\bin\soundor-vst3-host.exe --asio-settings 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' [--driver 'AXE IO ASIO'] [--input 2] [--frames 128]
 .\build\asio\bin\soundor-vst3-host.exe --asio 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' 'AXE IO ASIO' 2 128
 ```
+
+### Audio settings and recovery
+
+- **In-editor Audio Settings**: press `Alt+Space` and choose **Audio
+  Settings...** from the editor window's system menu without stopping live
+  audio. Choose an exact ASIO driver, mono input channel, stereo hardware
+  output pair (`1-2`, `3-4`, ...), and requested buffer frames, and inspect the
+  live sample rate, actual driver buffer size, reported input/output/total
+  latencies (explicitly shown as `Unavailable` when missing), and plugin
+  latency separately.
+- **Retained plugin edits and persistence**: **Apply** reconfigures the same
+  loaded plugin instance (retaining edits) and atomically writes
+  `%LOCALAPPDATA%\Soundor\Centish\asio-v1.json` only after a processed audio
+  block is confirmed. **Cancel** discards draft changes and keeps audio
+  playing. Positional `--asio` launches and `--asio-list` bypass persistence.
+- **Vendor ASIO Control Panel**: opens `ASIOControlPanel()` on the currently
+  playing driver only (refused for inactive or different draft drivers). Rate,
+  buffer, or reset notifications reconcile cleanly on return.
+- **Recovery without silent substitution**: if a saved file is invalid, hardware
+  is missing, a switch fails, or playback stalls, the host rolls back once to
+  the previous working selection (when switching) or opens recovery settings
+  with **Retry** and **Cancel** instead of switching drivers or falling back to
+  WASAPI.
 
 ### Dependencies and licensing
 
@@ -88,8 +120,10 @@ SHA-256 verified, never committed to Git):
 
 - **PortAudio** (`628552cae0e9fefc3d035cc86ad93fa7574928cf`, MIT) — built as a
   static library with ASIO as the only host API (WASAPI, DirectSound, WMME, and
-  WDM-KS are disabled), with the upstream PR #1210 `ASIOInt32` adaptation for
-  ASIO SDK 2.3.5.
+  WDM-KS are disabled), with private configure-time adaptations for ASIO SDK
+  2.3.5 (`ASIOInt32`), non-mutating sample-rate checks, checked buffer disposal,
+  callback completion timeouts, latency validity, actual driver buffer frames,
+  and lock-free invalidation tracking.
 - **Steinberg ASIO SDK 2.3.5** (`2026-12-10`, dual-licensed under GPLv3 or the
   Proprietary Steinberg ASIO License) — local development and testing need no
   prior agreement; external distribution must follow either GPLv3 or a signed
@@ -97,21 +131,24 @@ SHA-256 verified, never committed to Git):
 
 ### Known shortcomings
 
-- **Windows x64 opt-in only**; no settings UI, preset persistence, dry mix, or
-  extra output routing (mono selected input to stereo hardware outputs 1–2;
-  extra outputs are silenced).
+- **Windows x64 opt-in only**; no preset storage, dry mix, hot-plug guarantees,
+  or measured round-trip latency calibration.
 - **Non-mutating rate handling**: reads the driver's current sample rate via
-  `IASIO::getSampleRate()` and refuses to switch drivers, fall back to WASAPI,
-  or silently change sample rate.
+  `ASIOGetSampleRate()` and refuses to switch drivers, fall back to WASAPI, or
+  silently change sample rate; only the vendor's ASIO Control Panel changes
+  hardware sample rate.
 - **Per-block processing work**: `Plugin::runProcess()` still locks and
   allocates per call, so audio glitches remain possible under system load. The
   callback try-locks `Plugin::processing()`, mutes on contention, fails closed
   on errors, and reports observed callback sizes, driver overruns/underruns,
-  and host contention skips/errors separately on exit.
+  and host contention skips/errors separately on stream stop.
 - **Software renderer fallback**: sets process-local `SOUNDOR_RENDERER=cpu`
   only if unset.
-- **Missing callbacks**: exits with an error if no audio callback arrives
-  within 5 seconds after stream start.
+- **Stalled playback watchdog**: enters recovery if no processed audio block
+  arrives within 5 seconds after stream start or during playback.
+- **Uncertain teardown preservation**: if an ASIO driver fails to stop, abort,
+  or dispose buffers cleanly, the host enters a terminal preserved state and
+  exits without freeing callback-owned resources.
 
 Documentation: [user guide](https://soundor.dev/docs/testing/vst3-host) and
 [internals](https://soundor.dev/docs/contribute/vst3-host) (building from

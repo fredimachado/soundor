@@ -26,6 +26,16 @@ endif()
 soundor_vst3_host_warnings(soundor_vst3_host_asio_test)
 add_test(NAME soundor_vst3_host_asio_test COMMAND soundor_vst3_host_asio_test)
 
+if(WIN32)
+  find_program(SOUNDOR_PWSH pwsh)
+  if(SOUNDOR_PWSH)
+    add_test(
+      NAME soundor_vst3_host_launcher_test
+      COMMAND "${SOUNDOR_PWSH}" -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/asio/LauncherTest.ps1"
+              -LauncherPath "${CMAKE_SOURCE_DIR}/Play-Centish.ps1")
+  endif()
+endif()
+
 # ── SoundorHostFixtures.vst3 ─────────────────────────────────────────────────
 
 set(sdk "${SOUNDOR_VST3_SDK_DIR}")
