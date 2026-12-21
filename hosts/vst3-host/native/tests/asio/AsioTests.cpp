@@ -1683,6 +1683,71 @@ namespace
         CHECK(count == 2);
         CHECK(patched.find("        EnsureCallbackHasCompleted( stream );") == std::string::npos);
 
+        // B1: private accessors for generation, preservation, latency validity, and actual driver frames.
+        CHECK(patched.find("extern \"C\" unsigned long SoundorAsioGeneration()") != std::string::npos);
+        CHECK(patched.find("extern \"C\" bool SoundorAsioPreserved()") != std::string::npos);
+        CHECK(patched.find("extern \"C\" bool SoundorAsioLatencyValid()") != std::string::npos);
+        CHECK(patched.find("extern \"C\" unsigned long SoundorAsioDriverFrames()") != std::string::npos);
+
+        // B1: checked ASIODisposeBuffers() runs before freeing stream memory in both failed-open and CloseStream,
+        // latching SoundorAsioPreserved on disposal failure.
+        const size_t errorLabel = patched.find("error:\n    PA_DEBUG((\"goto errored\\n\"));");
+        const size_t closeFn = patched.find("static PaError CloseStream( PaStream* s )");
+        CHECK(errorLabel != std::string::npos);
+        CHECK(closeFn != std::string::npos && closeFn > errorLabel);
+        if (errorLabel != std::string::npos && closeFn != std::string::npos && closeFn > errorLabel)
+        {
+            const std::string_view openErr(patched.data() + errorLabel, closeFn - errorLabel);
+            const size_t errDispose = openErr.find("ASIODisposeBuffers()");
+            const size_t errFree = openErr.find("PaUtil_FreeMemory( stream );");
+            CHECK(errDispose != std::string_view::npos);
+            CHECK(errFree != std::string_view::npos);
+            CHECK(errDispose < errFree);
+            CHECK(openErr.find("InterlockedExchange(&soundorAsioPreserved_, 1);") != std::string_view::npos);
+        }
+        if (closeFn != std::string::npos)
+        {
+            const size_t bufferSwitchFn = patched.find("static void bufferSwitch(", closeFn);
+            CHECK(bufferSwitchFn != std::string::npos);
+            if (bufferSwitchFn != std::string::npos)
+            {
+                const std::string_view closeBody(patched.data() + closeFn, bufferSwitchFn - closeFn);
+                const size_t closeDispose = closeBody.find("ASIODisposeBuffers()");
+                const size_t closeFree = closeBody.find("PaUtil_FreeMemory( stream );");
+                CHECK(closeDispose != std::string_view::npos);
+                CHECK(closeFree != std::string_view::npos);
+                CHECK(closeDispose < closeFree);
+                CHECK(closeBody.find("InterlockedExchange(&soundorAsioPreserved_, 1);") != std::string_view::npos);
+            }
+        }
+
+        // B1: pre-start ASIOGetSampleRate check and failed ASIOStart remains abortable (isStopped stays 0).
+        const size_t startFn = patched.find("static PaError StartStream( PaStream *s )");
+        const size_t ensureFn = patched.find("static PaError EnsureCallbackHasCompleted(", startFn);
+        CHECK(startFn != std::string::npos && ensureFn != std::string::npos && ensureFn > startFn);
+        if (startFn != std::string::npos && ensureFn != std::string::npos && ensureFn > startFn)
+        {
+            const std::string_view startBody(patched.data() + startFn, ensureFn - startFn);
+            const size_t preStartRate = startBody.find("ASIOGetSampleRate( &liveRate )");
+            const size_t asioStart = startBody.find("ASIOStart()");
+            CHECK(preStartRate != std::string_view::npos);
+            CHECK(asioStart != std::string_view::npos);
+            CHECK(preStartRate < asioStart);
+            const size_t startFail = startBody.find("if( asioError != ASE_OK )", asioStart);
+            CHECK(startFail != std::string_view::npos);
+            if (startFail != std::string_view::npos)
+            {
+                const std::string_view failBlock = startBody.substr(startFail);
+                CHECK(failBlock.find("stream->isStopped = 1;") == std::string_view::npos);
+            }
+        }
+
+        // B1: invalidation counter increments on reset, buffer size, latency, and changed/invalid sample rate.
+        CHECK(patched.find("InterlockedIncrement(&soundorAsioGeneration_);") != std::string::npos);
+        CHECK(patched.find(
+                  "ASIOGetLatencies( &stream->asioInputLatencyFrames, &stream->asioOutputLatencyFrames ) == ASE_OK")
+              != std::string::npos);
+
         // Upstream source tree must remain unmodified (safe for external source overrides).
         CHECK(upstream.find("ASIOSetSampleRate(") != std::string::npos);
         CHECK(upstream.find("static void EnsureCallbackHasCompleted( PaAsioStream *stream )") != std::string::npos);

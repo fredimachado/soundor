@@ -245,11 +245,28 @@ if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
   # SOUNDOR_PORTAUDIO_DIR (safe for external source overrides and repeatable
   # across reconfigures). Fails closed if any expected upstream anchor changes.
   function(soundor_pa_replace_required var old new label)
-    string(FIND "${${var}}" "${old}" pos)
-    if(pos EQUAL -1)
-      message(FATAL_ERROR "PortAudio pa_asio.cpp adaptation failed (${label}): expected upstream pattern not found")
+    set(expected_count 1)
+    if(ARGC GREATER 4)
+      set(expected_count "${ARGV4}")
     endif()
-    string(REPLACE "${old}" "${new}" updated "${${var}}")
+    set(src "${${var}}")
+    set(found_count 0)
+    set(search "${src}")
+    string(LENGTH "${old}" old_len)
+    while(TRUE)
+      string(FIND "${search}" "${old}" pos)
+      if(pos EQUAL -1)
+        break()
+      endif()
+      math(EXPR found_count "${found_count} + 1")
+      math(EXPR next_pos "${pos} + ${old_len}")
+      string(SUBSTRING "${search}" "${next_pos}" -1 search)
+    endwhile()
+    if(NOT found_count EQUAL expected_count)
+      message(FATAL_ERROR
+        "PortAudio pa_asio.cpp adaptation failed (${label}): expected ${expected_count} match(es), found ${found_count}")
+    endif()
+    string(REPLACE "${old}" "${new}" updated "${src}")
     set(${var} "${updated}" PARENT_SCOPE)
   endfunction()
 
@@ -260,60 +277,412 @@ if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
 
   # 1. ASIO SDK 2.3.5 ASIOInt32 signatures (upstream PortAudio PR #1210).
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static void bufferSwitch(long index, ASIOBool processNow);"
-    "static void bufferSwitch(ASIOInt32 index, ASIOBool processNow);"
+    [=[static void bufferSwitch(long index, ASIOBool processNow);]=]
+    [=[static void bufferSwitch(ASIOInt32 index, ASIOBool processNow);]=]
     "ASIOInt32 bufferSwitch decl")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, long index, ASIOBool processNow);"
-    "static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, ASIOInt32 index, ASIOBool processNow);"
+    [=[static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, long index, ASIOBool processNow);]=]
+    [=[static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, ASIOInt32 index, ASIOBool processNow);]=]
     "ASIOInt32 bufferSwitchTimeInfo decl")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static long asioMessages(long selector, long value, void* message, double* opt);"
-    "static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt);"
+    [=[static long asioMessages(long selector, long value, void* message, double* opt);]=]
+    [=[static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt);]=]
     "ASIOInt32 asioMessages decl")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "    long inputChannelCount, outputChannelCount;\n    long bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;"
-    "    ASIOInt32 inputChannelCount, outputChannelCount;\n    ASIOInt32 bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;"
+[=[    long inputChannelCount, outputChannelCount;
+    long bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;]=]
+[=[    ASIOInt32 inputChannelCount, outputChannelCount;
+    ASIOInt32 bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;]=]
     "ASIOInt32 PaAsioDriverInfo")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "    long asioInputLatencyFrames, asioOutputLatencyFrames;"
-    "    ASIOInt32 asioInputLatencyFrames, asioOutputLatencyFrames;"
+    [=[    long asioInputLatencyFrames, asioOutputLatencyFrames;]=]
+    [=[    ASIOInt32 asioInputLatencyFrames, asioOutputLatencyFrames;]=]
     "ASIOInt32 PaAsioStream latencies")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "    long numSources=32;"
-    "    ASIOInt32 numSources=32;"
+    [=[    long numSources=32;]=]
+    [=[    ASIOInt32 numSources=32;]=]
     "ASIOInt32 numSources")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static void bufferSwitch(long index, ASIOBool directProcess)"
-    "static void bufferSwitch(ASIOInt32 index, ASIOBool directProcess)"
+    [=[static void bufferSwitch(long index, ASIOBool directProcess)]=]
+    [=[static void bufferSwitch(ASIOInt32 index, ASIOBool directProcess)]=]
     "ASIOInt32 bufferSwitch def")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, long index, ASIOBool directProcess )"
-    "static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, ASIOInt32 index, ASIOBool directProcess )"
+    [=[static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, long index, ASIOBool directProcess )]=]
+    [=[static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, ASIOInt32 index, ASIOBool directProcess )]=]
     "ASIOInt32 bufferSwitchTimeInfo def")
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static long asioMessages(long selector, long value, void* message, double* opt)"
-    "static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt)"
+    [=[static long asioMessages(long selector, long value, void* message, double* opt)]=]
+    [=[static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt)]=]
     "ASIOInt32 asioMessages def")
 
-  # 2. Never mutate the ASIO driver's sample rate: reject any current-rate mismatch
-  #    before calling ASIOSetSampleRate (closes query-to-open clock-change race).
+  # 2. Private lock-free state accessors for invalidation generation, uncertain
+  #    disposal preservation, latency validity, and actual driver buffer frames.
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "    if (oldRate != sampleRate){\n        /* Set sample rate */\n\n        PA_DEBUG((\"before ASIOSetSampleRate(%f)\\n\",sampleRate));\n\n        /*\n            If you have problems with some drivers when externally clocked,\n            try switching on the following line and commenting out the one after it.\n            See IsUsingExternalClockSource() for more info.\n        */\n        //if( IsUsingExternalClockSource() ){\n        if( false ){\n            asioError = ASIOSetSampleRate( 0 );\n        }else{\n            asioError = ASIOSetSampleRate( sampleRate );\n        }\n        if( asioError != ASE_OK )\n        {\n            result = paInvalidSampleRate;\n            PA_DEBUG((\"ERROR: ASIOSetSampleRate: %s\\n\", PaAsio_GetAsioErrorText(asioError) ));\n            goto error;\n        }\n        PA_DEBUG((\"after ASIOSetSampleRate(%f)\\n\",sampleRate));\n    }"
-    "    if (oldRate != sampleRate){\n        result = paInvalidSampleRate;\n        PA_DEBUG((\"ERROR: refusing sample rate change to %f; driver rate is %f\\n\", sampleRate, oldRate));\n        goto error;\n    }"
+    [=[static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */]=]
+[=[static PaAsioStream *theAsioStream = 0; /* due to ASIO sdk limitations there can be only one stream */
+static volatile LONG soundorAsioGeneration_ = 0;
+static volatile LONG soundorAsioPreserved_ = 0;
+static volatile LONG soundorAsioLatencyValid_ = 0;
+static volatile LONG soundorAsioDriverFrames_ = 0;
+
+extern "C" unsigned long SoundorAsioGeneration()
+{
+    return static_cast<unsigned long>(InterlockedCompareExchange(&soundorAsioGeneration_, 0, 0));
+}
+
+extern "C" bool SoundorAsioPreserved()
+{
+    return InterlockedCompareExchange(&soundorAsioPreserved_, 0, 0) != 0;
+}
+
+extern "C" bool SoundorAsioLatencyValid()
+{
+    return InterlockedCompareExchange(&soundorAsioLatencyValid_, 0, 0) != 0;
+}
+
+extern "C" unsigned long SoundorAsioDriverFrames()
+{
+    return static_cast<unsigned long>(InterlockedCompareExchange(&soundorAsioDriverFrames_, 0, 0));
+}]=]
+    "Soundor ASIO private state accessors")
+
+  # 3. Never mutate the ASIO driver's sample rate: reject any current-rate
+  #    mismatch before calling ASIOSetSampleRate (closes query/open race).
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[    if (oldRate != sampleRate){
+        /* Set sample rate */
+
+        PA_DEBUG(("before ASIOSetSampleRate(%f)\n",sampleRate));
+
+        /*
+            If you have problems with some drivers when externally clocked,
+            try switching on the following line and commenting out the one after it.
+            See IsUsingExternalClockSource() for more info.
+        */
+        //if( IsUsingExternalClockSource() ){
+        if( false ){
+            asioError = ASIOSetSampleRate( 0 );
+        }else{
+            asioError = ASIOSetSampleRate( sampleRate );
+        }
+        if( asioError != ASE_OK )
+        {
+            result = paInvalidSampleRate;
+            PA_DEBUG(("ERROR: ASIOSetSampleRate: %s\n", PaAsio_GetAsioErrorText(asioError) ));
+            goto error;
+        }
+        PA_DEBUG(("after ASIOSetSampleRate(%f)\n",sampleRate));
+    }]=]
+[=[    if (oldRate != sampleRate){
+        result = paInvalidSampleRate;
+        PA_DEBUG(("ERROR: refusing sample rate change to %f; driver rate is %f\n", sampleRate, oldRate));
+        goto error;
+    }]=]
     "non-mutating ValidateAndSetSampleRate")
 
-  # 3. Propagate paTimedOut when EnsureCallbackHasCompleted times out with an
-  #    in-flight callback on both StopStream and AbortStream so callers do not
-  #    close and free stream buffers under a live callback.
+  # 4. Check ASIOGetLatencies and publish actual framesPerHostBuffer.
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "static void EnsureCallbackHasCompleted( PaAsioStream *stream )\n{\n    // make sure that the callback is not still in-flight after ASIOStop()\n    // returns. This has been observed to happen on the Hoontech DSP24 for\n    // example.\n    int count = 2000;  // only wait for 2 seconds, rather than hanging.\n    while( stream->reenterCount != -1 && count > 0 )\n    {\n        Sleep(1);\n        --count;\n    }\n}"
-    "static PaError EnsureCallbackHasCompleted( PaAsioStream *stream )\n{\n    // make sure that the callback is not still in-flight after ASIOStop()\n    // returns. This has been observed to happen on the Hoontech DSP24 for\n    // example.\n    int count = 2000;  // only wait for 2 seconds, rather than hanging.\n    while( stream->reenterCount != -1 && count > 0 )\n    {\n        Sleep(1);\n        --count;\n    }\n    return stream->reenterCount == -1 ? paNoError : paTimedOut;\n}"
+    [=[    ASIOGetLatencies( &stream->asioInputLatencyFrames, &stream->asioOutputLatencyFrames );]=]
+[=[    stream->asioInputLatencyFrames = 0;
+    stream->asioOutputLatencyFrames = 0;
+    if( ASIOGetLatencies( &stream->asioInputLatencyFrames, &stream->asioOutputLatencyFrames ) == ASE_OK
+        && stream->asioInputLatencyFrames >= 0 && stream->asioOutputLatencyFrames >= 0 )
+    {
+        InterlockedExchange(&soundorAsioLatencyValid_, 1);
+    }
+    else
+    {
+        stream->asioInputLatencyFrames = 0;
+        stream->asioOutputLatencyFrames = 0;
+        InterlockedExchange(&soundorAsioLatencyValid_, 0);
+    }]=]
+    "checked ASIOGetLatencies")
+
+  soundor_pa_replace_required(soundor_pa_asio_updated
+    [=[    stream->framesPerHostCallback = framesPerHostBuffer;]=]
+[=[    stream->framesPerHostCallback = framesPerHostBuffer;
+    InterlockedExchange(&soundorAsioDriverFrames_, static_cast<LONG>(framesPerHostBuffer));]=]
+    "publish actual framesPerHostCallback")
+
+  # 5. Checked ASIODisposeBuffers before freeing stream memory in OpenStream
+  #    error path and CloseStream; latch SoundorAsioPreserved on disposal error.
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[error:
+    PA_DEBUG(("goto errored\n"));
+    if( stream )]=]
+[=[error:
+    PA_DEBUG(("goto errored\n"));
+    if( asioBuffersCreated )
+    {
+        ASIOError disposeError = ASIODisposeBuffers();
+        if( disposeError != ASE_OK )
+        {
+            InterlockedExchange(&soundorAsioPreserved_, 1);
+            PA_ASIO_SET_LAST_ASIO_ERROR( disposeError );
+            return result != paNoError ? result : paUnanticipatedHostError;
+        }
+        asioBuffersCreated = 0;
+    }
+    if( stream )]=]
+    "OpenStream checked disposal before free")
+
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[static PaError CloseStream( PaStream* s )
+{
+    PaError result = paNoError;
+    PaAsioStream *stream = (PaAsioStream*)s;
+
+    /*
+        IMPLEMENT ME:
+            - additional stream closing + cleanup
+    */
+
+    PaUtil_TerminateBufferProcessor( &stream->bufferProcessor );
+    PaUtil_TerminateStreamRepresentation( &stream->streamRepresentation );
+
+    stream->asioHostApi->openAsioDeviceIndex = paNoDevice;
+
+    CloseHandle( stream->completedBuffersPlayedEvent );
+
+    /* Using blocking i/o interface... */
+    if( stream->blockingState )
+    {
+        PaUtil_TerminateBufferProcessor( &stream->blockingState->bufferProcessor );
+
+        if( stream->inputChannelCount ) {
+            PaUtil_FreeMemory( stream->blockingState->readRingBufferData );
+            PaUtil_FreeMemory( stream->blockingState->readStreamBuffer  );
+            CloseHandle( stream->blockingState->readFramesReadyEvent );
+        }
+        if( stream->outputChannelCount ) {
+            PaUtil_FreeMemory( stream->blockingState->writeRingBufferData );
+            PaUtil_FreeMemory( stream->blockingState->writeStreamBuffer );
+            CloseHandle( stream->blockingState->writeBuffersReadyEvent );
+        }
+
+        PaUtil_FreeMemory( stream->blockingState );
+    }
+
+    PaUtil_FreeMemory( stream->asioBufferInfos );
+    PaUtil_FreeMemory( stream->asioChannelInfos );
+    PaUtil_FreeMemory( stream->bufferPtrs );
+    PaUtil_FreeMemory( stream );
+
+    ASIODisposeBuffers();
+    UnloadAsioDriver();
+
+    theAsioStream = 0;
+
+    return result;
+}]=]
+[=[static PaError CloseStream( PaStream* s )
+{
+    PaError result = paNoError;
+    PaAsioStream *stream = (PaAsioStream*)s;
+
+    ASIOError disposeError = ASIODisposeBuffers();
+    if( disposeError != ASE_OK )
+    {
+        InterlockedExchange(&soundorAsioPreserved_, 1);
+        PA_ASIO_SET_LAST_ASIO_ERROR( disposeError );
+        return paUnanticipatedHostError;
+    }
+
+    UnloadAsioDriver();
+    theAsioStream = 0;
+    InterlockedExchange(&soundorAsioDriverFrames_, 0);
+    InterlockedExchange(&soundorAsioLatencyValid_, 0);
+
+    PaUtil_TerminateBufferProcessor( &stream->bufferProcessor );
+    PaUtil_TerminateStreamRepresentation( &stream->streamRepresentation );
+
+    stream->asioHostApi->openAsioDeviceIndex = paNoDevice;
+
+    CloseHandle( stream->completedBuffersPlayedEvent );
+
+    /* Using blocking i/o interface... */
+    if( stream->blockingState )
+    {
+        PaUtil_TerminateBufferProcessor( &stream->blockingState->bufferProcessor );
+
+        if( stream->inputChannelCount ) {
+            PaUtil_FreeMemory( stream->blockingState->readRingBufferData );
+            PaUtil_FreeMemory( stream->blockingState->readStreamBuffer  );
+            CloseHandle( stream->blockingState->readFramesReadyEvent );
+        }
+        if( stream->outputChannelCount ) {
+            PaUtil_FreeMemory( stream->blockingState->writeRingBufferData );
+            PaUtil_FreeMemory( stream->blockingState->writeStreamBuffer );
+            CloseHandle( stream->blockingState->writeBuffersReadyEvent );
+        }
+
+        PaUtil_FreeMemory( stream->blockingState );
+    }
+
+    PaUtil_FreeMemory( stream->asioBufferInfos );
+    PaUtil_FreeMemory( stream->asioChannelInfos );
+    PaUtil_FreeMemory( stream->bufferPtrs );
+    PaUtil_FreeMemory( stream );
+
+    return result;
+}]=]
+    "CloseStream checked disposal before free")
+
+  # 6. Increment invalidation generation on genuine/invalid sampleRateChanged,
+  #    kAsioBufferSizeChange, kAsioResetRequest, and kAsioLatenciesChanged.
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[    (void) sRate; /* unused parameter */
+    PA_DEBUG( ("sampleRateChanged : %d \n", sRate));]=]
+[=[    if( !theAsioStream || !(sRate > 0.0) || sRate != theAsioStream->streamRepresentation.streamInfo.sampleRate )
+        InterlockedIncrement(&soundorAsioGeneration_);
+    PA_DEBUG( ("sampleRateChanged : %f \n", sRate));]=]
+    "sampleRateChanged invalidation")
+
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[        case kAsioSelectorSupported:
+            if(value == kAsioResetRequest
+            || value == kAsioEngineVersion
+            || value == kAsioResyncRequest
+            || value == kAsioLatenciesChanged]=]
+[=[        case kAsioSelectorSupported:
+            if(value == kAsioResetRequest
+            || value == kAsioBufferSizeChange
+            || value == kAsioEngineVersion
+            || value == kAsioResyncRequest
+            || value == kAsioLatenciesChanged]=]
+    "kAsioBufferSizeChange selector support")
+
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[        case kAsioBufferSizeChange:
+            //printf("kAsioBufferSizeChange \n");
+            break;
+
+        case kAsioResetRequest:
+            // defer the task and perform the reset of the driver during the next "safe" situation
+            // You cannot reset the driver right now, as this code is called from the driver.
+            // Reset the driver is done by completely destruct is. I.e. ASIOStop(), ASIODisposeBuffers(), Destruction
+            // Afterwards you initialize the driver again.
+
+            /*FIXME: commented the next line out
+
+                see: "PA/ASIO ignores some driver notifications it probably shouldn't"
+                http://www.portaudio.com/trac/ticket/108
+            */
+            //asioDriverInfo.stopped;  // In this sample the processing will just stop
+            ret = 1L;
+            break;]=]
+[=[        case kAsioBufferSizeChange:
+            InterlockedIncrement(&soundorAsioGeneration_);
+            ret = 1L;
+            break;
+
+        case kAsioResetRequest:
+            InterlockedIncrement(&soundorAsioGeneration_);
+            ret = 1L;
+            break;]=]
+    "kAsioBufferSizeChange and kAsioResetRequest invalidation")
+
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[        case kAsioLatenciesChanged:
+            // This will inform the host application that the drivers were latencies changed.
+            // Beware, it this does not mean that the buffer sizes have changed!
+            // You might need to update internal delay data.
+            ret = 1L;
+            //printf("kAsioLatenciesChanged \n");
+            break;]=]
+[=[        case kAsioLatenciesChanged:
+            InterlockedIncrement(&soundorAsioGeneration_);
+            ret = 1L;
+            break;]=]
+    "kAsioLatenciesChanged invalidation")
+
+  # 7. Verify live driver rate immediately before ASIOStart and leave failed
+  #    ASIOStart abortable (do not mark isStopped = 1 so pa_front.c runs abort).
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[        /* initialize these variables before the callback has a chance to be invoked */
+        stream->isStopped = 0;
+        stream->isActive = 1;
+        stream->streamFinishedCallbackCalled = false;
+
+        asioError = ASIOStart();
+        if( asioError != ASE_OK )
+        {
+            stream->isStopped = 1;
+            stream->isActive = 0;
+
+            result = paUnanticipatedHostError;
+            PA_ASIO_SET_LAST_ASIO_ERROR( asioError );
+        }]=]
+[=[        ASIOSampleRate liveRate = 0.0;
+        ASIOError rateError = ASIOGetSampleRate( &liveRate );
+        if( rateError != ASE_OK || !(liveRate > 0.0) || liveRate != stream->streamRepresentation.streamInfo.sampleRate )
+        {
+            result = paInvalidSampleRate;
+            PA_ASIO_SET_LAST_ASIO_ERROR( rateError );
+            return result;
+        }
+
+        /* initialize these variables before the callback has a chance to be invoked */
+        stream->isStopped = 0;
+        stream->isActive = 1;
+        stream->streamFinishedCallbackCalled = false;
+
+        asioError = ASIOStart();
+        if( asioError != ASE_OK )
+        {
+            /* Leave stream->isStopped = 0 so Pa_AbortStream() is not bypassed
+               if the driver began callbacks despite returning an error. */
+            stream->isActive = 0;
+
+            result = paUnanticipatedHostError;
+            PA_ASIO_SET_LAST_ASIO_ERROR( asioError );
+        }]=]
+    "StartStream pre-start rate check and abortable failed start")
+
+  # 8. Propagate paTimedOut when EnsureCallbackHasCompleted times out with an
+  #    in-flight callback on both StopStream and AbortStream (exact count = 2).
+  soundor_pa_replace_required(soundor_pa_asio_updated
+[=[static void EnsureCallbackHasCompleted( PaAsioStream *stream )
+{
+    // make sure that the callback is not still in-flight after ASIOStop()
+    // returns. This has been observed to happen on the Hoontech DSP24 for
+    // example.
+    int count = 2000;  // only wait for 2 seconds, rather than hanging.
+    while( stream->reenterCount != -1 && count > 0 )
+    {
+        Sleep(1);
+        --count;
+    }
+}]=]
+[=[static PaError EnsureCallbackHasCompleted( PaAsioStream *stream )
+{
+    // make sure that the callback is not still in-flight after ASIOStop()
+    // returns. This has been observed to happen on the Hoontech DSP24 for
+    // example.
+    int count = 2000;  // only wait for 2 seconds, rather than hanging.
+    while( stream->reenterCount != -1 && count > 0 )
+    {
+        Sleep(1);
+        --count;
+    }
+    return stream->reenterCount == -1 ? paNoError : paTimedOut;
+}]=]
     "EnsureCallbackHasCompleted return status")
+
   soundor_pa_replace_required(soundor_pa_asio_updated
-    "    asioError = ASIOStop();\n    if( asioError == ASE_OK )\n    {\n        EnsureCallbackHasCompleted( stream );\n    }"
-    "    asioError = ASIOStop();\n    if( asioError == ASE_OK )\n    {\n        PaError callbackResult = EnsureCallbackHasCompleted( stream );\n        if( callbackResult != paNoError )\n            result = callbackResult;\n    }"
-    "StopStream/AbortStream callback completion timeout propagation")
+[=[    asioError = ASIOStop();
+    if( asioError == ASE_OK )
+    {
+        EnsureCallbackHasCompleted( stream );
+    }]=]
+[=[    asioError = ASIOStop();
+    if( asioError == ASE_OK )
+    {
+        PaError callbackResult = EnsureCallbackHasCompleted( stream );
+        if( callbackResult != paNoError )
+            result = callbackResult;
+    }]=]
+    "StopStream and AbortStream callback completion timeout propagation" 2)
 
   # Fail-closed verification on the generated source.
   string(FIND "${soundor_pa_asio_updated}" "ASIOSetSampleRate(" soundor_pa_set_sr_pos)
