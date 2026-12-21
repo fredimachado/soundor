@@ -35,6 +35,84 @@ For live auditioning, select a WAV, MP3, or FLAC file in the host or call
 `host.setAudio({ file })` with its path. The file loops through the plugin
 while live audio is running and the transport is playing.
 
+## Windows ASIO live play (opt-in)
+
+An opt-in, JUCE-free Windows x64 build (`SOUNDOR_VST3_HOST_ASIO=ON`, default
+`OFF`) runs a mono-to-stereo VST3 plugin directly against one Windows ASIO
+driver with its native editor window, bypassing SDL audio and the Node
+protocol.
+
+### Build and test
+
+From `hosts/vst3-host` (using the workspace MSVC wrapper when `cmake` is not
+on `PATH`):
+
+```powershell
+node ../../native-toolchain/src/cli.ts run cmake -S . -B build/asio -G Ninja -DCMAKE_BUILD_TYPE=Release -DSOUNDOR_VST3_HOST_ASIO=ON -DSOUNDOR_VST3_HOST_BUILD_TESTS=ON
+node ../../native-toolchain/src/cli.ts run cmake --build build/asio
+node ../../native-toolchain/src/cli.ts run ctest --test-dir build/asio --output-on-failure
+```
+
+Default builds (`SOUNDOR_VST3_HOST_ASIO=OFF`) never fetch or link PortAudio or
+the ASIO SDK; hardware-free unit tests (`soundor_vst3_host_asio_test`) still
+build and run with ASIO off.
+
+### One-command play
+
+Close other audio hosts first, then run from `hosts/vst3-host`:
+
+```powershell
+.\Play-Centish.ps1
+```
+
+List installed ASIO drivers and override defaults (`-Plugin`, `-Driver`,
+`-InputChannel`, `-Frames`, `-HostExe`):
+
+```powershell
+.\Play-Centish.ps1 -List
+.\Play-Centish.ps1 -Driver 'AXE IO ASIO' -InputChannel 2 -Frames 64
+```
+
+Direct CLI invocations:
+
+```powershell
+.\build\asio\bin\soundor-vst3-host.exe --asio-list
+.\build\asio\bin\soundor-vst3-host.exe --asio 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' 'AXE IO ASIO' 2 128
+```
+
+### Dependencies and licensing
+
+When `SOUNDOR_VST3_HOST_ASIO=ON`, CMake downloads pinned upstream archives into
+the local Soundor cache (`%LOCALAPPDATA%\Soundor\cache\vst3-host\downloads`,
+SHA-256 verified, never committed to Git):
+
+- **PortAudio** (`628552cae0e9fefc3d035cc86ad93fa7574928cf`, MIT) — built as a
+  static library with ASIO as the only host API (WASAPI, DirectSound, WMME, and
+  WDM-KS are disabled), with the upstream PR #1210 `ASIOInt32` adaptation for
+  ASIO SDK 2.3.5.
+- **Steinberg ASIO SDK 2.3.5** (`2026-12-10`, dual-licensed under GPLv3 or the
+  Proprietary Steinberg ASIO License) — local development and testing need no
+  prior agreement; external distribution must follow either GPLv3 or a signed
+  Steinberg ASIO SDK License Agreement.
+
+### Known shortcomings
+
+- **Windows x64 opt-in only**; no settings UI, preset persistence, dry mix, or
+  extra output routing (mono selected input to stereo hardware outputs 1–2;
+  extra outputs are silenced).
+- **Non-mutating rate handling**: reads the driver's current sample rate via
+  `IASIO::getSampleRate()` and refuses to switch drivers, fall back to WASAPI,
+  or silently change sample rate.
+- **Per-block processing work**: `Plugin::runProcess()` still locks and
+  allocates per call, so audio glitches remain possible under system load. The
+  callback try-locks `Plugin::processing()`, mutes on contention, fails closed
+  on errors, and reports observed callback sizes, driver overruns/underruns,
+  and host contention skips/errors separately on exit.
+- **Software renderer fallback**: sets process-local `SOUNDOR_RENDERER=cpu`
+  only if unset.
+- **Missing callbacks**: exits with an error if no audio callback arrives
+  within 5 seconds after stream start.
+
 Documentation: [user guide](https://soundor.dev/docs/testing/vst3-host) and
 [internals](https://soundor.dev/docs/contribute/vst3-host) (building from
 source, prebuilt selection, releases).
@@ -42,5 +120,5 @@ source, prebuilt selection, releases).
 ## License
 
 MIT (LICENSE). See [NOTICE.md](NOTICE.md) for the VST3 SDK, SDL, miniaudio,
-Dear ImGui, and Inter. VST is a registered trademark of Steinberg Media
-Technologies GmbH.
+Dear ImGui, and Inter. VST and ASIO are registered trademarks of Steinberg
+Media Technologies GmbH.
