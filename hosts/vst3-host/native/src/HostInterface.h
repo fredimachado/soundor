@@ -30,6 +30,14 @@ struct SDL_Window;
 
 namespace soundor::vst3host
 {
+    // An optional live device backend supplies its own monitor and settings.
+    struct LiveControls
+    {
+        virtual ~LiveControls() = default;
+        virtual void drawMonitor(float scale) = 0;
+        virtual void drawDevices() = 0;
+    };
+
     /** What the interface controls. */
     struct HostModel
     {
@@ -40,10 +48,11 @@ namespace soundor::vst3host
         std::function<void(const std::string& event, Json params)> emit;
         /** The standalone file player never reads or writes development host preferences. */
         bool filePlayer = false;
+        LiveControls* live = nullptr;
 
         void saveSettings() const
         {
-            if (! filePlayer)
+            if (! filePlayer && ! live)
                 settings.save();
         }
     };

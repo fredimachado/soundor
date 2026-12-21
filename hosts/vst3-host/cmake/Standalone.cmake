@@ -1,6 +1,10 @@
 # Run from the host package via pnpm standalone <bundle.vst3> [icon.ico].
 cmake_minimum_required(VERSION 3.25)
 file(REAL_PATH "${CMAKE_CURRENT_LIST_DIR}/.." host)
+if(NOT CMAKE_HOST_WIN32)
+  include("${CMAKE_CURRENT_LIST_DIR}/NativeStandalone.cmake")
+  return()
+endif()
 if(DEFINED PLAYER_BUNDLE AND CMAKE_HOST_WIN32)
   # Called by the runtime. All writes go to the project's cache and output.
   file(REAL_PATH "${PLAYER_BUNDLE}" plugin)

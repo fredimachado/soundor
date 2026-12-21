@@ -495,8 +495,10 @@ async function vst3Build(
       ? resolve(ctx.paths.root, player.icon)
       : undefined;
   if (standalone) {
-    if (machine(deps).target !== 'windows-x64')
-      throw new EnvError('The standalone player requires Windows x64.');
+    if (debug && machine(deps).target !== 'windows-x64')
+      throw new EnvError(
+        'The standalone debug file player requires Windows x64.',
+      );
     if (icon && !(deps.exists ?? existsSync)(icon))
       throw new EnvError(`Standalone icon not found: ${icon}`);
   }

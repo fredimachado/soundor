@@ -33,6 +33,11 @@ option(SOUNDOR_VST3_HOST_CLANG_TIDY "Check the host's own sources with clang-tid
 option(SOUNDOR_VST3_HOST_ASIO "Enable opt-in Windows ASIO live-play mode (PortAudio + Steinberg ASIO SDK)" OFF)
 option(SOUNDOR_STANDALONE_DEBUG "Package the Windows file player with the development host interface" OFF)
 
+option(SOUNDOR_NATIVE_PLAYER "Build the CoreAudio or ALSA standalone player" OFF)
+if(SOUNDOR_NATIVE_PLAYER AND NOT (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+  message(FATAL_ERROR "The native player requires macOS or Linux.")
+endif()
+
 if(SOUNDOR_VST3_HOST_ASIO AND NOT WIN32)
   message(FATAL_ERROR "SOUNDOR_VST3_HOST_ASIO is only supported on Windows.")
 endif()
@@ -247,6 +252,33 @@ target_link_libraries(soundor-vst3-host PRIVATE soundor_vst3_sdk_hosting soundor
 set_source_files_properties("${SOUNDOR_VST3_HOST_FONTS_SOURCE}" PROPERTIES SKIP_LINTING ON)
 soundor_vst3_host_warnings(soundor-vst3-host)
 soundor_vst3_host_output(soundor-vst3-host RUNTIME "${CMAKE_BINARY_DIR}/bin")
+
+if(SOUNDOR_NATIVE_PLAYER)
+  add_executable(soundor-standalone
+    native/src/NativePlayer.cpp native/src/NativeAudio.cpp native/src/LiveProcess.cpp
+    native/src/AsioCore.cpp native/src/SessionStorage.cpp
+    native/src/Plugin.cpp native/src/Bundle.cpp native/src/HostContext.cpp native/src/Ipc.cpp native/src/Json.cpp
+    ${soundor_interface_sources})
+  target_include_directories(soundor-standalone PRIVATE native/src "${CMAKE_BINARY_DIR}/generated")
+  target_link_libraries(soundor-standalone PRIVATE soundor_vst3_sdk_hosting soundor_imgui
+    soundor_miniaudio SDL3::SDL3-static portaudio)
+  set(SOUNDOR_STANDALONE_FRAMES 128 CACHE STRING "First-run buffer size")
+  option(SOUNDOR_STANDALONE_TOOLBAR "Show the monitor strip" ON)
+  target_compile_definitions(soundor-standalone PRIVATE SOUNDOR_STANDALONE_FRAMES=${SOUNDOR_STANDALONE_FRAMES}
+    SOUNDOR_STANDALONE_TOOLBAR=$<BOOL:${SOUNDOR_STANDALONE_TOOLBAR}>)
+  if(APPLE)
+    target_sources(soundor-standalone PRIVATE native/src/EventLoopMac.mm native/src/EditorAreaMac.mm
+      native/src/EditorWindowMac.mm native/src/MicrophoneMac.mm)
+    target_link_libraries(soundor-standalone PRIVATE "-framework Cocoa" "-framework AVFoundation")
+  else()
+    target_include_directories(soundor-standalone SYSTEM PRIVATE "${SOUNDOR_X11_INCLUDE_DIR}")
+    target_sources(soundor-standalone PRIVATE native/src/EventLoopLinux.cpp native/src/EditorAreaX11.cpp native/src/X11Library.cpp)
+    target_link_libraries(soundor-standalone PRIVATE ALSA::ALSA)
+    target_link_options(soundor-standalone PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+  soundor_vst3_host_warnings(soundor-standalone)
+  soundor_vst3_host_output(soundor-standalone RUNTIME "${CMAKE_BINARY_DIR}/bin")
+endif()
 
 if(SOUNDOR_VST3_HOST_BUILD_TESTS)
   enable_testing()

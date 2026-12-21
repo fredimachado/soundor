@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleName</key><string>@escaped@</string>
+  <key>CFBundleDisplayName</key><string>@escaped@</string>
+  <key>CFBundleIdentifier</key><string>dev.soundor.player.p@id@</string>
+  <key>CFBundleExecutable</key><string>Soundor</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>@escaped@ needs audio input to process your instrument or microphone.</string>
+  @iconEntry@
+</dict>
+</plist>

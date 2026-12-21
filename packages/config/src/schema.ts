@@ -143,7 +143,9 @@ const standaloneSchema = z.strictObject({
       'expected a usable Windows application name',
     )
     .optional(),
-  icon: text.regex(/[.]ico$/i, 'expected an .ico file').optional(),
+  icon: text
+    .regex(/[.](ico|icns)$/i, 'expected an .ico or .icns file')
+    .optional(),
   toolbar: z.boolean().optional(),
   audio: z
     .strictObject({

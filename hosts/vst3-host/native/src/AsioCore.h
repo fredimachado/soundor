@@ -152,7 +152,7 @@ namespace soundor::vst3host
         and catches all exceptions. Returns false on fatal error (invalid
         buffers, oversized block, process failure, or exception). */
     template <class Process>
-    bool render(Render& state, std::span<const float*> inputs, size_t input, std::span<float*> outputs, size_t frames,
+    bool render(Render& state, InputChannels inputs, size_t input, std::span<float*> outputs, size_t frames,
                 Process&& process) noexcept
     {
         auto clearAllOutputs = [&]() noexcept
@@ -229,9 +229,9 @@ namespace soundor::vst3host
         configurations never emit audio during modal vendor panels or
         mid-render invalidations, and never count toward processed blocks. */
     template <class Process, class CurrentGeneration>
-    bool renderGuarded(Render& state, std::span<const float*> inputs, size_t input, std::span<float*> outputs,
-                       size_t frames, unsigned long expectedGeneration, CurrentGeneration&& currentGeneration,
-                       Process&& process, bool& processedOk) noexcept
+    bool renderGuarded(Render& state, InputChannels inputs, size_t input, std::span<float*> outputs, size_t frames,
+                       unsigned long expectedGeneration, CurrentGeneration&& currentGeneration, Process&& process,
+                       bool& processedOk) noexcept
     {
         processedOk = false;
         auto clearAllOutputs = [&]() noexcept

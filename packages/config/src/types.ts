@@ -236,7 +236,7 @@ export interface UserPresetsConfig {
   extension?: string;
 }
 
-/** Windows x64 standalone packaging. All settings are optional. */
+/** Standalone packaging for the current OS. All settings are optional. */
 export interface StandaloneConfig {
   /** Windows file name without an extension. Defaults to the VST3 bundle name. */
   name?: string;

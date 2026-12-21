@@ -153,7 +153,8 @@ namespace soundor::vst3host
 
     bool HostInterface::animating() const
     {
-        return wantedSize_.has_value() || model_.audio.running() || meters_[0] > 0.001F || meters_[1] > 0.001F;
+        return model_.live || wantedSize_.has_value() || model_.audio.running() || meters_[0] > 0.001F
+               || meters_[1] > 0.001F;
     }
 
     void HostInterface::startAudio()
@@ -274,7 +275,7 @@ namespace soundor::vst3host
                 drawEditorImage(layout);
             return;
         }
-        if (parameterGeneration_ != model_.plugin.parameterGeneration())
+        if (! model_.live && parameterGeneration_ != model_.plugin.parameterGeneration())
         {
             parameterGeneration_ = model_.plugin.parameterGeneration();
             parameters_ = model_.plugin.hostParameters();
@@ -473,101 +474,112 @@ namespace soundor::vst3host
             ImGui::SameLine();
         };
 
-        LiveAudio& audio = model_.audio;
-        const bool failed = ! audio.running() && ! audioFailure_.empty();
-        const bool silent = audio.muted();
-        const char* audioTip = failed ? "Retry audio" : ! audio.running() ? "Start audio" : silent ? "Unmute" : "Mute";
-        if (iconButton("audio", silent ? Icon::muted : Icon::speaker, audioTip, audio.running() && silent,
-                       failed            ? bad
-                       : audio.running() ? text
-                                         : muted))
+        if (model_.live)
         {
-            if (! audio.running())
-                startAudio();
-            else
-            {
-                audio.setMuted(! silent);
-                audioChanged();
-            }
+            model_.live->drawMonitor(scale_);
         }
-
-        // Volume: a thin track and a knob, with a meter under the track.
+        else
         {
-            const ImVec2 size(84 * scale_, button);
-            ImGui::InvisibleButton("volume", size);
-            const ImVec2 min = ImGui::GetItemRectMin();
-            const float left = min.x + 6 * scale_;
-            const float right = min.x + size.x - 6 * scale_;
-            if (ImGui::IsItemActive())
+            LiveAudio& audio = model_.audio;
+            const bool failed = ! audio.running() && ! audioFailure_.empty();
+            const bool silent = audio.muted();
+            const char* audioTip = failed              ? "Retry audio"
+                                   : ! audio.running() ? "Start audio"
+                                   : silent            ? "Unmute"
+                                                       : "Mute";
+            if (iconButton("audio", silent ? Icon::muted : Icon::speaker, audioTip, audio.running() && silent,
+                           failed            ? bad
+                           : audio.running() ? text
+                                             : muted))
             {
-                const float value = (ImGui::GetIO().MousePos.x - left) / (right - left);
-                audio.setVolume(std::clamp(value, 0.0F, 1.0F));
-                model_.settings.volume = audio.volume();
-            }
-            if (ImGui::IsItemDeactivated())
-            {
-                model_.saveSettings();
-                audioChanged();
-            }
-            const float y = min.y + size.y / 2;
-            const auto volume = static_cast<float>(audio.volume());
-            const float knob = left + (right - left) * volume;
-            list->AddRectFilled(ImVec2(left, y - 2 * scale_), ImVec2(right, y + 2 * scale_), line, 2 * scale_);
-            list->AddRectFilled(ImVec2(left, y - 2 * scale_), ImVec2(knob, y + 2 * scale_), silent ? muted : accent,
-                                2 * scale_);
-            const float level = std::min(1.0F, std::max(meters_[0], meters_[1]));
-            if (level > 0.001F)
-                list->AddRectFilled(ImVec2(left, y + 5 * scale_), ImVec2(left + (right - left) * level, y + 7 * scale_),
-                                    level > 0.99F  ? bad
-                                    : level > 0.7F ? warn
-                                                   : good,
-                                    scale_);
-            list->AddCircleFilled(ImVec2(knob, y), 6 * scale_,
-                                  ImGui::IsItemHovered() || ImGui::IsItemActive() ? IM_COL32(0xff, 0xff, 0xff, 0xff)
-                                                                                  : text);
-            ImGui::SetItemTooltip("Output volume");
-            ImGui::SameLine();
-        }
-        divider();
-
-        const Transport transport = model_.plugin.transport();
-        if (iconButton("play", transport.playing ? Icon::pause : Icon::play, transport.playing ? "Pause" : "Play",
-                       transport.playing))
-        {
-            if (transport.playing)
-                model_.plugin.editTransport([](Transport& edited) { edited.playing = false; });
-            else
-                play();
-        }
-        if (iconButton("stop", Icon::stop, "Stop", false))
-        {
-            model_.plugin.editTransport(
-                [](Transport& edited)
+                if (! audio.running())
+                    startAudio();
+                else
                 {
-                    edited.playing = false;
-                    edited.samplePosition = 0;
-                });
-            if (model_.filePlayer)
+                    audio.setMuted(! silent);
+                    audioChanged();
+                }
+            }
+
+            // Volume: a thin track and a knob, with a meter under the track.
             {
-                // Reopening the stream starts the file at frame zero. Pause
-                // leaves the stream open and preserves its read position.
-                model_.audio.stop();
-                audioChanged();
+                const ImVec2 size(84 * scale_, button);
+                ImGui::InvisibleButton("volume", size);
+                const ImVec2 min = ImGui::GetItemRectMin();
+                const float left = min.x + 6 * scale_;
+                const float right = min.x + size.x - 6 * scale_;
+                if (ImGui::IsItemActive())
+                {
+                    const float value = (ImGui::GetIO().MousePos.x - left) / (right - left);
+                    audio.setVolume(std::clamp(value, 0.0F, 1.0F));
+                    model_.settings.volume = audio.volume();
+                }
+                if (ImGui::IsItemDeactivated())
+                {
+                    model_.saveSettings();
+                    audioChanged();
+                }
+                const float y = min.y + size.y / 2;
+                const auto volume = static_cast<float>(audio.volume());
+                const float knob = left + (right - left) * volume;
+                list->AddRectFilled(ImVec2(left, y - 2 * scale_), ImVec2(right, y + 2 * scale_), line, 2 * scale_);
+                list->AddRectFilled(ImVec2(left, y - 2 * scale_), ImVec2(knob, y + 2 * scale_), silent ? muted : accent,
+                                    2 * scale_);
+                const float level = std::min(1.0F, std::max(meters_[0], meters_[1]));
+                if (level > 0.001F)
+                    list->AddRectFilled(ImVec2(left, y + 5 * scale_),
+                                        ImVec2(left + (right - left) * level, y + 7 * scale_),
+                                        level > 0.99F  ? bad
+                                        : level > 0.7F ? warn
+                                                       : good,
+                                        scale_);
+                list->AddCircleFilled(ImVec2(knob, y), 6 * scale_,
+                                      ImGui::IsItemHovered() || ImGui::IsItemActive() ? IM_COL32(0xff, 0xff, 0xff, 0xff)
+                                                                                      : text);
+                ImGui::SetItemTooltip("Output volume");
+                ImGui::SameLine();
+            }
+            divider();
+
+            const Transport transport = model_.plugin.transport();
+            if (iconButton("play", transport.playing ? Icon::pause : Icon::play, transport.playing ? "Pause" : "Play",
+                           transport.playing))
+            {
+                if (transport.playing)
+                    model_.plugin.editTransport([](Transport& edited) { edited.playing = false; });
+                else
+                    play();
+            }
+            if (iconButton("stop", Icon::stop, "Stop", false))
+            {
+                model_.plugin.editTransport(
+                    [](Transport& edited)
+                    {
+                        edited.playing = false;
+                        edited.samplePosition = 0;
+                    });
+                if (model_.filePlayer)
+                {
+                    // Reopening the stream starts the file at frame zero. Pause
+                    // leaves the stream open and preserves its read position.
+                    model_.audio.stop();
+                    audioChanged();
+                }
+            }
+            {
+                const std::string position = barBeat(transport, model_.plugin.setup().sampleRate);
+                const ImVec2 size(48 * scale_, button);
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                ImGui::Dummy(size);
+                const ImVec2 textSize = ImGui::CalcTextSize(position.c_str());
+                list->AddText(ImVec2(at.x + (size.x - textSize.x) / 2, at.y + (size.y - textSize.y) / 2),
+                              transport.playing ? text : muted, position.c_str());
+                ImGui::SetItemTooltip("Position (bar.beat)");
+                ImGui::SameLine();
             }
         }
-        {
-            const std::string position = barBeat(transport, model_.plugin.setup().sampleRate);
-            const ImVec2 size(48 * scale_, button);
-            const ImVec2 at = ImGui::GetCursorScreenPos();
-            ImGui::Dummy(size);
-            const ImVec2 textSize = ImGui::CalcTextSize(position.c_str());
-            list->AddText(ImVec2(at.x + (size.x - textSize.x) / 2, at.y + (size.y - textSize.y) / 2),
-                          transport.playing ? text : muted, position.c_str());
-            ImGui::SetItemTooltip("Position (bar.beat)");
-            ImGui::SameLine();
-        }
         divider();
-        if (iconButton("panel", Icon::panel, "Host settings", panelOpen_))
+        if (iconButton("panel", Icon::panel, model_.live ? "Audio Settings" : "Host settings", panelOpen_))
         {
             panelOpen_ = ! panelOpen_;
             model_.settings.panelOpen = panelOpen_;
@@ -675,7 +687,8 @@ namespace soundor::vst3host
             list->AddText(ImVec2(origin.x + 54 * scale_, origin.y + 9 * scale_), text, name.c_str());
             ImGui::PopFont();
             ImGui::PushFont(nullptr, 11);
-            list->AddText(ImVec2(origin.x + 54 * scale_, origin.y + 28 * scale_), muted, "Soundor VST3 host");
+            list->AddText(ImVec2(origin.x + 54 * scale_, origin.y + 28 * scale_), muted,
+                          model_.live ? "Audio Settings" : "Soundor VST3 host");
             ImGui::PopFont();
             ImGui::SetCursorScreenPos(ImVec2(origin.x + layout.panelWidth - 40 * scale_, origin.y + 10 * scale_));
             const float button = 32 * scale_;
@@ -700,14 +713,19 @@ namespace soundor::vst3host
         ImGui::BeginChild("body", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PushItemWidth(-1);
         firstSection_ = true;
-        drawTransport();
-        drawAudio();
-        if (model_.plugin.hasEventInput())
-            drawKeyboard();
-        drawParameters();
-        drawPlugin();
-        if (! model_.filePlayer)
-            drawSettings();
+        if (model_.live)
+            model_.live->drawDevices();
+        else
+        {
+            drawTransport();
+            drawAudio();
+            if (model_.plugin.hasEventInput())
+                drawKeyboard();
+            drawParameters();
+            drawPlugin();
+            if (! model_.filePlayer)
+                drawSettings();
+        }
         ImGui::PopItemWidth();
         ImGui::EndChild();
         ImGui::PopStyleVar();
