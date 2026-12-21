@@ -643,6 +643,8 @@ namespace soundor::vst3host
             return actions;
         }
         actions.canCancel = true;
+        if (std::holds_alternative<Starting>(controller.playback()))
+            return actions;
         actions.canApply = isDraftValid(draft, controller.devices());
         actions.canRetry = std::holds_alternative<Idle>(controller.playback());
         if (const auto* playing = std::get_if<Playing>(&controller.playback()))
@@ -946,8 +948,8 @@ namespace soundor::vst3host
 
     void AsioSessionController::apply(const AudioSettings& candidate)
     {
-        if (inTransition_ || inPanel_ || exitLatched_ || shutdownDone_ || std::holds_alternative<Preserved>(playback_)
-            || std::holds_alternative<Closed>(playback_))
+        if (inTransition_ || inPanel_ || exitLatched_ || shutdownDone_ || std::holds_alternative<Starting>(playback_)
+            || std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
             return;
 
         struct TransitionGuard
@@ -986,9 +988,6 @@ namespace soundor::vst3host
             startCandidate(candidate, previous, hooks_.persistConfirmed, false);
             return;
         }
-
-        if (std::holds_alternative<Starting>(playback_) && ! teardownActiveAttempt(false))
-            return;
 
         startCandidate(candidate, std::nullopt, hooks_.persistConfirmed, false);
     }
@@ -1073,7 +1072,7 @@ namespace soundor::vst3host
                 return;
             if (exitLatched_)
                 return;
-            startCandidate(current, std::nullopt, false, false);
+            startCandidate(current, std::nullopt, false, true);
             return;
         }
 
@@ -1120,10 +1119,17 @@ namespace soundor::vst3host
         } guard { .flag = inTransition_ };
         inTransition_ = true;
 
-        const bool invalidated = hooks_.generation && hooks_.generation() != active_->startGeneration;
-        const bool fatal = active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire);
         const std::optional<bool> streamActive =
             hooks_.isStreamActive ? hooks_.isStreamActive() : std::optional<bool>(true);
+        if (exitLatched_ || shutdownDone_ || ! active_.has_value())
+            return;
+        if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+        {
+            enterPreserved("ASIO backend entered preserved state");
+            return;
+        }
+        const bool invalidated = hooks_.generation && hooks_.generation() != active_->startGeneration;
+        const bool fatal = active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire);
         const bool inactiveOrError = ! streamActive.has_value() || ! *streamActive;
         const uint64_t processed =
             active_->stats != nullptr ? active_->stats->processedBlocks.load(std::memory_order_relaxed) : 0;

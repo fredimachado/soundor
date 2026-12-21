@@ -948,6 +948,69 @@ namespace
             std::array<float, 4> r {};
             CHECK(! extractPlanarStereo(undersized, 4, l, r));
         }
+
+        // 8. renderGuarded checks lock-free generation before processing and before publishing audio
+        //    (e.g. invalidation arriving while a modal panel is open or mid-render).
+        {
+            std::array<float, 4> in0 { 0.5F, 0.5F, 0.5F, 0.5F };
+            std::array<float, 4> out0 { 9.0F, 9.0F, 9.0F, 9.0F };
+            std::array<float, 4> out1 { 9.0F, 9.0F, 9.0F, 9.0F };
+            std::array<const float*, 1> ins { in0.data() };
+            std::array<float*, 2> outs { out0.data(), out1.data() };
+
+            // 8a. Already invalidated before processing: clears outputs, skips process, processedOk == false.
+            Render state { .capacity = 4, .gain = asioMonitorTargetGain };
+            std::atomic<unsigned long> gen { 2 };
+            int processCalls = 0;
+            bool processedOk = true;
+            CHECK(renderGuarded(
+                state, ins, 0, outs, 4, 1UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
+                [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                {
+                    ++processCalls;
+                    std::fill(l.begin(), l.end(), 1.0F);
+                    std::fill(r.begin(), r.end(), 1.0F);
+                    return ProcessStatus::ok;
+                },
+                processedOk));
+            CHECK(processCalls == 0);
+            CHECK(! processedOk);
+            CHECK(state.gain == 0.0F);
+            CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
+
+            // 8b. Invalidated mid-render (during process): wipes rendered audio to silence, processedOk == false.
+            state.gain = asioMonitorTargetGain;
+            gen.store(5, std::memory_order_release);
+            CHECK(renderGuarded(
+                state, ins, 0, outs, 4, 5UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
+                [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                {
+                    std::fill(l.begin(), l.end(), 0.8F);
+                    std::fill(r.begin(), r.end(), 0.8F);
+                    gen.store(6, std::memory_order_release);
+                    return ProcessStatus::ok;
+                },
+                processedOk));
+            CHECK(! processedOk);
+            CHECK(state.gain == 0.0F);
+            CHECK(out0[0] == 0.0F && out0[3] == 0.0F);
+            CHECK(out1[0] == 0.0F && out1[3] == 0.0F);
+
+            // 8c. Matching generation publishes audio and sets processedOk == true.
+            state.gain = asioMonitorTargetGain;
+            gen.store(6, std::memory_order_release);
+            CHECK(renderGuarded(
+                state, ins, 0, outs, 4, 6UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
+                [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                {
+                    std::fill(l.begin(), l.end(), 0.5F);
+                    std::fill(r.begin(), r.end(), -0.5F);
+                    return ProcessStatus::ok;
+                },
+                processedOk));
+            CHECK(processedOk);
+            CHECK(out0[0] > 0.2F && out1[0] < -0.2F);
+        }
     }
 
     struct FakeAttemptState
@@ -1029,6 +1092,7 @@ namespace
         std::function<void(FakeAsioEnv&, const AudioSettings&, AsioAttempt&)> onOpen;
         std::function<void(FakeAsioEnv&)> onPreparePlugin;
         std::function<void(FakeAsioEnv&)> onStartAttempt;
+        std::function<void(FakeAsioEnv&)> onIsStreamActive;
         std::function<void(FakeAsioEnv&)> onCloseAttempt;
         std::function<void(FakeAsioEnv&)> onPanel;
         std::function<void(FakeAsioEnv&)> onBeforeGateDrain;
@@ -1142,6 +1206,8 @@ namespace
             hooks.isStreamActive = [this]() -> std::optional<bool>
             {
                 ++isStreamActiveCalls;
+                if (onIsStreamActive)
+                    onIsStreamActive(*this);
                 return isActiveResult;
             };
             hooks.isStreamStopped = [this]() -> std::optional<bool> { return isStoppedResult; };
@@ -1481,8 +1547,9 @@ namespace
             CHECK(std::holds_alternative<Closed>(controller.playback()));
         }
 
-        // 5. Panel rate change reopens once at fresh rate; delayed reset reopens once; repeated invalidation
-        //    enters Idle recovery.
+        // 5. Panel-triggered reopen counts toward the single automatic retry: a subsequent reset
+        //    after confirmed recovery enters Idle without another automatic reopen. Normal Playing
+        //    without panel reopens once on first delayed reset and enters Idle on a second reset.
         {
             FakeAsioEnv env;
             env.onPanel = [](FakeAsioEnv& e)
@@ -1496,6 +1563,7 @@ namespace
             controller.tick();
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
+            // Panel-triggered reopen counts as the one automatic recovery attempt.
             controller.panel("AXE IO ASIO");
             CHECK(std::holds_alternative<Starting>(controller.playback()));
             CHECK(env.openCalls == 2);
@@ -1506,38 +1574,135 @@ namespace
             controller.tick();
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
-            // First delayed reset after panel -> muted & reopens once.
+            // Reset following confirmed panel recovery must go Idle without another auto reopen.
+            env.generation.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            CHECK(env.openCalls == 2);
+            controller.shutdown();
+        }
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            // First delayed reset from normal Playing reopens once.
             env.generation.fetch_add(1, std::memory_order_release);
             controller.tick();
             CHECK(std::holds_alternative<Starting>(controller.playback()));
-            CHECK(env.openCalls == 3);
+            CHECK(env.openCalls == 2);
             if (env.state)
                 env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
             controller.tick();
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
-            // Repeated invalidation without user action -> enters Idle recovery (no infinite reopen loop).
+            // Second reset without user action enters Idle.
             env.generation.fetch_add(1, std::memory_order_release);
             controller.tick();
             CHECK(std::holds_alternative<Idle>(controller.playback()));
-            CHECK(env.openCalls == 3);
+            CHECK(env.openCalls == 2);
             controller.shutdown();
         }
 
-        // 6. Stale tick / replaced Starting attempt cannot confirm the new attempt.
+        // 6. Second Apply while Starting is disabled in dialogActions and rejected at controller
+        //    boundary (A confirmed, B awaiting processing, C refused, B fails -> A restored);
+        //    safe close/shutdown while Starting remains permitted.
         {
             FakeAsioEnv env;
+            const AudioSettings configB { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+            const AudioSettings configC { .driver = "Backup ASIO", .input = 1, .firstOutput = 1, .frames = 256 };
             AsioSessionController controller(env.makeHooks(false));
             controller.apply(initial);
-            CHECK(std::holds_alternative<Starting>(controller.playback()));
-            // Replace before confirmation.
-            controller.apply(AudioSettings { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 64 });
-            CHECK(std::holds_alternative<Starting>(controller.playback()));
-            controller.tick();
-            CHECK(std::holds_alternative<Starting>(controller.playback()));
             env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
             controller.tick();
             CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            controller.apply(configB);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            const DialogActions startingActions = dialogActions(controller, configC);
+            CHECK(! startingActions.canApply);
+            CHECK(! startingActions.canRetry);
+            CHECK(! startingActions.canOpenPanel);
+            CHECK(startingActions.canCancel);
+
+            const int opensBefore = env.openCalls;
+            controller.apply(configC);
+            CHECK(env.openCalls == opensBefore);
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == configB);
+
+            // B stalls -> rolls back to A (not lost by C).
+            env.nowMs += 5000;
+            controller.tick();
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == initial);
+            if (env.state)
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            if (const auto* p = std::get_if<Playing>(&controller.playback()))
+                CHECK(p->current == initial);
+
+            // Safe close while Starting still works cleanly.
+            controller.apply(configB);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            controller.requestClose();
+            controller.shutdown();
+            CHECK(std::holds_alternative<Closed>(controller.playback()));
+            CHECK(! env.streamOpen);
+        }
+
+        // 6b. Invalidation, fatal error, or close arriving during isStreamActive() before
+        //     confirmation prevents confirming Playing or saving settings.
+        {
+            // Invalidated during isStreamActive() when processedBlocks > 0.
+            FakeAsioEnv env;
+            env.onIsStreamActive = [](FakeAsioEnv& e) { e.generation.fetch_add(1, std::memory_order_release); };
+            AsioSessionController controller(env.makeHooks(true));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            CHECK(env.saveCalls == 0);
+            controller.shutdown();
+        }
+        {
+            // Fatal callback error arriving during isStreamActive() when processedBlocks > 0.
+            FakeAsioEnv env;
+            env.onIsStreamActive = [](FakeAsioEnv& e)
+            {
+                if (e.state)
+                    e.state->stats.fatalError.store(true, std::memory_order_release);
+            };
+            AsioSessionController controller(env.makeHooks(true));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            CHECK(env.saveCalls == 0);
+            controller.shutdown();
+        }
+        {
+            // Nested requestClose() arriving during isStreamActive() when processedBlocks > 0.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onIsStreamActive = [&](FakeAsioEnv&)
+            {
+                if (controllerPtr != nullptr)
+                    controllerPtr->requestClose();
+            };
+            AsioSessionController controller(env.makeHooks(true));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(controller.exitRequested());
+            CHECK(! std::holds_alternative<Playing>(controller.playback()));
+            CHECK(env.saveCalls == 0);
             controller.shutdown();
         }
 

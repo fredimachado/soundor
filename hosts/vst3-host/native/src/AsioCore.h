@@ -187,6 +187,58 @@ namespace soundor::vst3host
         return true;
     }
 
+    /** Generation-guarded callback render wrapper. Checks the lock-free
+        generation both before processing and before publishing audio so stale
+        configurations never emit audio during modal vendor panels or
+        mid-render invalidations, and never count toward processed blocks. */
+    template <class Process, class CurrentGeneration>
+    bool renderGuarded(Render& state, std::span<const float*> inputs, size_t input, std::span<float*> outputs,
+                       size_t frames, unsigned long expectedGeneration, CurrentGeneration&& currentGeneration,
+                       Process&& process, bool& processedOk) noexcept
+    {
+        processedOk = false;
+        auto clearAllOutputs = [&]() noexcept
+        {
+            if (frames == 0)
+                return;
+            for (float* channel : outputs)
+            {
+                if (channel != nullptr)
+                    std::fill_n(channel, frames, 0.0F);
+            }
+        };
+
+        if (currentGeneration() != expectedGeneration)
+        {
+            clearAllOutputs();
+            state.gain = 0.0F;
+            return true;
+        }
+
+        bool innerProcessed = false;
+        const bool ok = render(
+            state, inputs, input, outputs, frames,
+            [&](std::span<const float> monoIn, std::span<float> outLeft, std::span<float> outRight) -> ProcessStatus
+            {
+                const ProcessStatus status = process(monoIn, outLeft, outRight);
+                if (status == ProcessStatus::ok)
+                    innerProcessed = true;
+                return status;
+            });
+        if (! ok)
+            return false;
+
+        if (currentGeneration() != expectedGeneration)
+        {
+            clearAllOutputs();
+            state.gain = 0.0F;
+            return true;
+        }
+
+        processedOk = innerProcessed;
+        return true;
+    }
+
     /** Lock-free active-callback tracker whose release decrement is the
         callback's final access to the gate, so the UI thread may safely destroy
         the gate and callback-owned state as soon as activeCount reaches 0. */

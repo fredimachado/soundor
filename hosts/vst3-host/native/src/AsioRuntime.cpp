@@ -190,6 +190,7 @@ namespace soundor::vst3host
             AsioCallbackGate gate;
             AsioStats stats;
             Render renderState;
+            unsigned long expectedGeneration = 0;
             size_t requestedFrames = 0;
             size_t inputChannelCount = 0;
             size_t outputChannelCount = 2;
@@ -247,48 +248,49 @@ namespace soundor::vst3host
                 state->stats.outputUnderflows.fetch_add(1, std::memory_order_relaxed);
 
             bool processedOk = false;
-            const bool ok =
-                render(state->renderState, inputs, state->inputChannelIndex, outputs, frames,
-                       [state, &processedOk](std::span<const float> monoIn, std::span<float> outLeft,
-                                             std::span<float> outRight) -> ProcessStatus
-                       {
-                           if (state->plugin == nullptr)
-                               return ProcessStatus::failed;
-                           const std::unique_lock processing(state->plugin->processing(), std::try_to_lock);
-                           if (! processing.owns_lock())
-                           {
-                               state->stats.hostSkips.fetch_add(1, std::memory_order_relaxed);
-                               return ProcessStatus::busy;
-                           }
-                           if (! state->plugin->loaded() || ! state->plugin->active())
-                           {
-                               state->stats.hostSkips.fetch_add(1, std::memory_order_relaxed);
-                               return ProcessStatus::busy;
-                           }
+            const bool ok = renderGuarded(
+                state->renderState, inputs, state->inputChannelIndex, outputs, frames, state->expectedGeneration,
+                []() noexcept { return SoundorAsioGeneration(); },
+                [state](std::span<const float> monoIn, std::span<float> outLeft,
+                        std::span<float> outRight) -> ProcessStatus
+                {
+                    if (state->plugin == nullptr)
+                        return ProcessStatus::failed;
+                    const std::unique_lock processing(state->plugin->processing(), std::try_to_lock);
+                    if (! processing.owns_lock())
+                    {
+                        state->stats.hostSkips.fetch_add(1, std::memory_order_relaxed);
+                        return ProcessStatus::busy;
+                    }
+                    if (! state->plugin->loaded() || ! state->plugin->active())
+                    {
+                        state->stats.hostSkips.fetch_add(1, std::memory_order_relaxed);
+                        return ProcessStatus::busy;
+                    }
 
-                           auto& job = state->job;
-                           job.frames = static_cast<int64>(monoIn.size());
-                           if (job.inputs.empty() || job.inputs[0].empty())
-                               return ProcessStatus::failed;
-                           job.inputs[0][0] = monoIn.data();
-                           const size_t stereoBytes = monoIn.size() * 2 * sizeof(float);
-                           if (job.output.size() < stereoBytes)
-                               return ProcessStatus::failed;
-                           std::memset(job.output.data(), 0, stereoBytes);
-                           job.outputChanges.clear();
-                           job.outputEvents.clear();
-                           job.warnings.clear();
-                           job.error.clear();
+                    auto& job = state->job;
+                    job.frames = static_cast<int64>(monoIn.size());
+                    if (job.inputs.empty() || job.inputs[0].empty())
+                        return ProcessStatus::failed;
+                    job.inputs[0][0] = monoIn.data();
+                    const size_t stereoBytes = monoIn.size() * 2 * sizeof(float);
+                    if (job.output.size() < stereoBytes)
+                        return ProcessStatus::failed;
+                    std::memset(job.output.data(), 0, stereoBytes);
+                    job.outputChanges.clear();
+                    job.outputEvents.clear();
+                    job.warnings.clear();
+                    job.error.clear();
 
-                           state->plugin->runProcess(job);
-                           if (! job.error.empty())
-                               return ProcessStatus::failed;
-                           if (! extractPlanarStereo(std::span<const uint8_t>(job.output.data(), job.output.size()),
-                                                     monoIn.size(), outLeft, outRight))
-                               return ProcessStatus::failed;
-                           processedOk = true;
-                           return ProcessStatus::ok;
-                       });
+                    state->plugin->runProcess(job);
+                    if (! job.error.empty())
+                        return ProcessStatus::failed;
+                    if (! extractPlanarStereo(std::span<const uint8_t>(job.output.data(), job.output.size()),
+                                              monoIn.size(), outLeft, outRight))
+                        return ProcessStatus::failed;
+                    return ProcessStatus::ok;
+                },
+                processedOk);
 
             if (! ok)
             {
@@ -441,6 +443,7 @@ namespace soundor::vst3host
                     }
 
                     state = std::make_unique<AsioCallbackState>();
+                    state->expectedGeneration = attempt.startGeneration;
                     state->requestedFrames = static_cast<size_t>(settings.frames);
                     state->renderState.capacity = static_cast<size_t>(settings.frames);
                     state->renderState.gain = 0.0F;
