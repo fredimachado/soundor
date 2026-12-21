@@ -12,6 +12,9 @@
 #ifndef NOMINMAX
     #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <ole2.h>
 #include <portaudio.h>
@@ -23,19 +26,31 @@
 // clang-format on
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
+
+extern "C"
+{
+    unsigned long SoundorAsioGeneration();
+    bool SoundorAsioPreserved();
+    bool SoundorAsioLatencyValid();
+    unsigned long SoundorAsioDriverFrames();
+}
 
 namespace soundor::vst3host
 {
@@ -162,6 +177,13 @@ namespace soundor::vst3host
                 _putenv_s("SOUNDOR_RENDERER", "cpu");
         }
 
+        std::optional<double> sanitizeLatencyMs(double seconds, bool valid) noexcept
+        {
+            if (! valid || ! std::isfinite(seconds) || seconds < 0.0)
+                return std::nullopt;
+            return seconds * 1000.0;
+        }
+
         struct AsioCallbackState
         {
             AsioCallbackGate gate;
@@ -193,17 +215,28 @@ namespace soundor::vst3host
             const std::span<float*> outputs(rawOuts != nullptr ? const_cast<float**>(rawOuts) : nullptr,
                                             rawOuts != nullptr ? state->outputChannelCount : 0);
 
+            auto clearOutputs = [&]() noexcept
+            {
+                if (frames == 0)
+                    return;
+                for (float* ch : outputs)
+                {
+                    if (ch != nullptr)
+                        std::fill_n(ch, frames, 0.0F);
+                }
+            };
+
             if (scope.shuttingDown() || state->stats.fatalError.load(std::memory_order_relaxed))
             {
-                if (frames > 0)
-                {
-                    for (float* ch : outputs)
-                    {
-                        if (ch != nullptr)
-                            std::fill_n(ch, frames, 0.0F);
-                    }
-                }
+                clearOutputs();
                 return paComplete;
+            }
+
+            if (state->stats.muted.load(std::memory_order_acquire))
+            {
+                clearOutputs();
+                state->renderState.gain = 0.0F;
+                return paContinue;
             }
 
             state->stats.recordCallbackFrames(frames, state->requestedFrames);
@@ -212,10 +245,11 @@ namespace soundor::vst3host
             if ((statusFlags & paOutputUnderflow) != 0)
                 state->stats.outputUnderflows.fetch_add(1, std::memory_order_relaxed);
 
+            bool processedOk = false;
             const bool ok =
                 render(state->renderState, inputs, state->inputChannelIndex, outputs, frames,
-                       [state](std::span<const float> monoIn, std::span<float> outLeft,
-                               std::span<float> outRight) -> ProcessStatus
+                       [state, &processedOk](std::span<const float> monoIn, std::span<float> outLeft,
+                                             std::span<float> outRight) -> ProcessStatus
                        {
                            if (state->plugin == nullptr)
                                return ProcessStatus::failed;
@@ -251,6 +285,7 @@ namespace soundor::vst3host
                            if (! extractPlanarStereo(std::span<const uint8_t>(job.output.data(), job.output.size()),
                                                      monoIn.size(), outLeft, outRight))
                                return ProcessStatus::failed;
+                           processedOk = true;
                            return ProcessStatus::ok;
                        });
 
@@ -260,7 +295,549 @@ namespace soundor::vst3host
                 state->stats.fatalError.store(true, std::memory_order_release);
                 return paAbort;
             }
+            if (processedOk)
+                state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
             return paContinue;
+        }
+
+        // Heap-owned player retaining EventLoop, Plugin, callbacks, stream,
+        // state, and PortAudio initialization so queued tasks and uncertain
+        // teardowns never dangle against stack locals.
+        struct AsioPlayer
+        {
+            std::string bundlePath;
+            std::filesystem::path settingsPath;
+            std::unique_ptr<EventLoop> loop;
+            std::unique_ptr<Plugin> plugin;
+            std::unique_ptr<AsioCallbackState> state;
+            std::unique_ptr<AsioSessionController> controller;
+            std::atomic<bool> queuedAlive { true };
+
+            PaStream* stream = nullptr;
+            bool oleInitialized = false;
+            bool paInitialized = false;
+            bool streamStarted = false;
+            bool pluginSetupValid = false;
+            double configuredRate = 0.0;
+            int32 configuredBlockSize = 0;
+            EventLoop::Id watchdogTimerId = 0;
+            HWND editorHwnd = nullptr;
+            std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
+
+            void logAttemptStats() const
+            {
+                if (! state)
+                    return;
+                const uint64_t callbacks = state->stats.callbacks.load(std::memory_order_relaxed);
+                const uint64_t processed = state->stats.processedBlocks.load(std::memory_order_relaxed);
+                const uint64_t minFrames = callbacks > 0 ? state->stats.minFrames.load(std::memory_order_relaxed) : 0;
+                const uint64_t maxFrames = state->stats.maxFrames.load(std::memory_order_relaxed);
+                const uint64_t lastFrames = state->stats.lastFrames.load(std::memory_order_relaxed);
+                const uint64_t mismatched = state->stats.mismatchedFrameCallbacks.load(std::memory_order_relaxed);
+                const uint64_t inOver = state->stats.inputOverflows.load(std::memory_order_relaxed);
+                const uint64_t outUnder = state->stats.outputUnderflows.load(std::memory_order_relaxed);
+                const uint64_t hostSkips = state->stats.hostSkips.load(std::memory_order_relaxed);
+                const uint64_t hostErrors = state->stats.hostErrors.load(std::memory_order_relaxed);
+
+                std::fprintf(stderr,
+                             "ASIO live stopped: callbacks=%llu processed=%llu frames(min=%llu max=%llu last=%llu "
+                             "mismatched=%llu) xruns(inOverflow=%llu outUnderflow=%llu) hostSkips=%llu "
+                             "hostErrors=%llu\n",
+                             static_cast<unsigned long long>(callbacks), static_cast<unsigned long long>(processed),
+                             static_cast<unsigned long long>(minFrames), static_cast<unsigned long long>(maxFrames),
+                             static_cast<unsigned long long>(lastFrames), static_cast<unsigned long long>(mismatched),
+                             static_cast<unsigned long long>(inOver), static_cast<unsigned long long>(outUnder),
+                             static_cast<unsigned long long>(hostSkips), static_cast<unsigned long long>(hostErrors));
+                std::fflush(stderr);
+            }
+
+            bool init(bool persistConfirmed)
+            {
+                const HRESULT oleResult = OleInitialize(nullptr);
+                oleInitialized = SUCCEEDED(oleResult);
+                loop = EventLoop::create(true);
+
+                AsioSessionHooks hooks;
+                hooks.persistConfirmed = persistConfirmed;
+                hooks.progressTimeoutMs = 5000;
+
+                hooks.refreshDevices = [this](std::vector<AsioDeviceDescriptor>& devices, std::string& error)
+                {
+                    if (stream != nullptr)
+                    {
+                        error = "internal error: cannot refresh ASIO devices while stream is open";
+                        return false;
+                    }
+                    if (paInitialized)
+                    {
+                        Pa_Terminate();
+                        paInitialized = false;
+                    }
+                    const PaError initErr = Pa_Initialize();
+                    if (initErr != paNoError)
+                    {
+                        error = "PortAudio initialization failed: " + paErrorText(initErr);
+                        return false;
+                    }
+                    paInitialized = true;
+                    if (Pa_HostApiTypeIdToHostApiIndex(paASIO) < 0)
+                    {
+                        error = "PortAudio ASIO host API is unavailable in this build";
+                        return false;
+                    }
+                    devices = enumeratePortAudioDevices();
+                    return true;
+                };
+
+                hooks.openAttempt = [this](const AudioSettings& settings, const SelectedAsioDevice& selected,
+                                           std::array<int, 2> selectors, AsioAttempt& attempt, bool& preserved,
+                                           std::string& error)
+                {
+                    double currentRate = 0.0;
+                    if (! queryCurrentAsioSampleRate(selected.name, currentRate, error))
+                        return false;
+
+                    PaStreamParameters inParams {};
+                    inParams.device = static_cast<PaDeviceIndex>(selected.index);
+                    inParams.channelCount = selected.inputChannelCount;
+                    inParams.sampleFormat = paFloat32 | paNonInterleaved;
+                    inParams.suggestedLatency = static_cast<double>(settings.frames) / currentRate;
+
+                    PaAsioStreamInfo outAsioInfo {};
+                    outAsioInfo.size = sizeof(PaAsioStreamInfo);
+                    outAsioInfo.hostApiType = paASIO;
+                    outAsioInfo.version = 1;
+                    outAsioInfo.flags = paAsioUseChannelSelectors;
+                    outAsioInfo.channelSelectors = selectors.data();
+
+                    PaStreamParameters outParams {};
+                    outParams.device = static_cast<PaDeviceIndex>(selected.index);
+                    outParams.channelCount = 2;
+                    outParams.sampleFormat = paFloat32 | paNonInterleaved;
+                    outParams.suggestedLatency = static_cast<double>(settings.frames) / currentRate;
+                    outParams.hostApiSpecificStreamInfo = &outAsioInfo;
+
+                    const PaError formatErr = Pa_IsFormatSupported(&inParams, &outParams, currentRate);
+                    if (formatErr != paFormatIsSupported)
+                    {
+                        error = "ASIO driver \"" + selected.name + "\" rejected duplex float32 format at current rate "
+                                + std::to_string(currentRate) + " Hz: " + paErrorText(formatErr);
+                        return false;
+                    }
+
+                    state = std::make_unique<AsioCallbackState>();
+                    state->requestedFrames = static_cast<size_t>(settings.frames);
+                    state->renderState.capacity = static_cast<size_t>(settings.frames);
+                    state->renderState.gain = 0.0F;
+                    state->inputChannelCount = static_cast<size_t>(selected.inputChannelCount);
+                    state->outputChannelCount = 2;
+                    state->inputChannelIndex = selected.inputChannelIndex;
+
+                    const PaError openErr = Pa_OpenStream(&stream, &inParams, &outParams, currentRate,
+                                                          static_cast<unsigned long>(settings.frames), paNoFlag,
+                                                          &paAsioCallback, state.get());
+                    if (openErr != paNoError || stream == nullptr)
+                    {
+                        error =
+                            "failed to open ASIO duplex stream on \"" + selected.name + "\": " + paErrorText(openErr);
+                        if (SoundorAsioPreserved())
+                            preserved = true;
+                        else
+                            state.reset();
+                        return false;
+                    }
+
+                    const PaStreamInfo* info = Pa_GetStreamInfo(stream);
+                    if (info == nullptr || ! std::isfinite(info->sampleRate) || info->sampleRate <= 0.0
+                        || std::fabs(info->sampleRate - currentRate) > 1e-3)
+                    {
+                        error =
+                            info == nullptr
+                                ? "ASIO stream did not report stream info"
+                                : ("ASIO stream reported sample rate " + std::to_string(info->sampleRate)
+                                   + " Hz, differing from driver current rate " + std::to_string(currentRate) + " Hz");
+                        const PaError closeErr = Pa_CloseStream(stream);
+                        if (closeErr != paNoError || SoundorAsioPreserved())
+                        {
+                            preserved = true;
+                        }
+                        else
+                        {
+                            stream = nullptr;
+                            state.reset();
+                        }
+                        return false;
+                    }
+
+                    const unsigned long driverFrames = SoundorAsioDriverFrames();
+                    const unsigned long effectiveDriverFrames =
+                        driverFrames > 0 ? driverFrames : static_cast<unsigned long>(settings.frames);
+                    state->renderState.capacity = std::max<size_t>(static_cast<size_t>(settings.frames),
+                                                                   static_cast<size_t>(effectiveDriverFrames));
+
+                    const bool latencyValid = SoundorAsioLatencyValid();
+                    attempt.gate = &state->gate;
+                    attempt.stats = &state->stats;
+                    attempt.report = StreamReport {
+                        .rate = info->sampleRate,
+                        .driverFrames = effectiveDriverFrames,
+                        .inputMs = sanitizeLatencyMs(info->inputLatency, latencyValid),
+                        .outputMs = sanitizeLatencyMs(info->outputLatency, latencyValid),
+                        .pluginSamples = 0,
+                    };
+                    return true;
+                };
+
+                hooks.preparePlugin = [this](const StreamReport& report, const AudioSettings& settings,
+                                             AsioAttempt& attempt, std::string& error)
+                {
+                    try
+                    {
+                        const auto blockSize = static_cast<int32>(std::max<size_t>(
+                            static_cast<size_t>(settings.frames), static_cast<size_t>(report.driverFrames)));
+                        Setup setup;
+                        setup.sampleRate = report.rate;
+                        setup.blockSize = blockSize;
+                        setup.processMode = Vst::kRealtime;
+                        setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
+                        setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
+
+                        if (! plugin)
+                        {
+                            PluginCallbacks callbacks;
+                            callbacks.emit = [this](const std::string& event, const Json& /*params*/)
+                            {
+                                if (! queuedAlive.load(std::memory_order_acquire))
+                                    return;
+                                if (event == "editorClosed" && controller)
+                                    controller->requestClose();
+                            };
+                            callbacks.createWindow = [this](const std::string& title, int width, int height,
+                                                            EditorWindow::Callbacks windowCallbacks,
+                                                            std::string& winError)
+                            {
+                                auto window = EditorWindow::create(*loop, title, width, height,
+                                                                   std::move(windowCallbacks), winError);
+                                if (window)
+                                    editorHwnd = static_cast<HWND>(window->parentHandle());
+                                return window;
+                            };
+
+                            plugin = std::make_unique<Plugin>(*loop, true, std::move(callbacks));
+                            plugin->load(bundlePath, "", "", setup);
+                            if (! plugin->active() || plugin->mainInputChannels() != 1
+                                || plugin->mainOutputChannels() != 2)
+                            {
+                                error = "plugin \"" + plugin->name() + "\" negotiated "
+                                        + std::to_string(plugin->mainInputChannels()) + " input(s) and "
+                                        + std::to_string(plugin->mainOutputChannels())
+                                        + " output(s); active mono-to-stereo layout is required";
+                                plugin.reset();
+                                editorHwnd = nullptr;
+                                return false;
+                            }
+                            plugin->openEditor(std::nullopt);
+                            configuredRate = report.rate;
+                            configuredBlockSize = blockSize;
+                            pluginSetupValid = true;
+                        }
+                        else if (! pluginSetupValid || std::fabs(configuredRate - report.rate) > 1e-3
+                                 || configuredBlockSize != blockSize)
+                        {
+                            pluginSetupValid = false;
+                            plugin->configure(setup);
+                            if (! plugin->active() || plugin->mainInputChannels() != 1
+                                || plugin->mainOutputChannels() != 2)
+                            {
+                                error = "plugin \"" + plugin->name()
+                                        + "\" did not stay active in mono-to-stereo layout after reconfigure";
+                                return false;
+                            }
+                            configuredRate = report.rate;
+                            configuredBlockSize = blockSize;
+                            pluginSetupValid = true;
+                        }
+                        else if (! plugin->active() || plugin->mainInputChannels() != 1
+                                 || plugin->mainOutputChannels() != 2)
+                        {
+                            error = "plugin \"" + plugin->name() + "\" is not active in mono-to-stereo layout";
+                            return false;
+                        }
+
+                        const auto inBuses = plugin->inputBusChannels();
+                        const auto outBuses = plugin->outputBusChannels();
+                        state->job.inputs.assign(inBuses.size(), {});
+                        for (size_t bus = 0; bus < inBuses.size(); ++bus)
+                        {
+                            state->job.inputs[bus].assign(static_cast<size_t>(std::max<int32>(inBuses[bus], 0)),
+                                                          nullptr);
+                        }
+                        state->job.outputChannels.assign(outBuses.size(), 0);
+                        if (! outBuses.empty())
+                            state->job.outputChannels[0] = 2;
+                        state->job.output.resize(state->renderState.capacity * 2 * sizeof(float));
+                        state->job.outputChanges.reserve(64);
+                        state->job.outputEvents.reserve(64);
+                        state->job.warnings.reserve(16);
+                        state->renderState.gain = 0.0F;
+                        state->plugin = plugin.get();
+
+                        attempt.report.pluginSamples = plugin->latencySamples();
+                        return true;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        error = e.what();
+                        return false;
+                    }
+                };
+
+                hooks.startAttempt = [this](AsioAttempt& attempt, std::string& error)
+                {
+                    const PaError startErr = Pa_StartStream(stream);
+                    if (startErr != paNoError)
+                    {
+                        error = "failed to start ASIO stream: " + paErrorText(startErr);
+                        return false;
+                    }
+                    streamStarted = true;
+
+                    const auto total = totalLatencyMs(attempt.report);
+                    std::fprintf(stderr,
+                                 "ASIO live started: plugin=\"%s\" rate=%.1f Hz requestedFrames=%zu "
+                                 "driverFrames=%lu\n",
+                                 plugin ? plugin->name().c_str() : "", attempt.report.rate, state->requestedFrames,
+                                 attempt.report.driverFrames);
+                    if (attempt.report.inputMs.has_value() && attempt.report.outputMs.has_value() && total.has_value())
+                    {
+                        std::fprintf(
+                            stderr,
+                            "  reportedLatency: in=%.2f ms, out=%.2f ms, total=%.2f ms, "
+                            "pluginLatency=%u samples (%.2f ms)\n",
+                            *attempt.report.inputMs, *attempt.report.outputMs, *total,
+                            static_cast<unsigned>(attempt.report.pluginSamples),
+                            attempt.report.rate > 0.0
+                                ? (1000.0 * static_cast<double>(attempt.report.pluginSamples) / attempt.report.rate)
+                                : 0.0);
+                    }
+                    else
+                    {
+                        std::fprintf(
+                            stderr, "  reportedLatency: unavailable, pluginLatency=%u samples (%.2f ms)\n",
+                            static_cast<unsigned>(attempt.report.pluginSamples),
+                            attempt.report.rate > 0.0
+                                ? (1000.0 * static_cast<double>(attempt.report.pluginSamples) / attempt.report.rate)
+                                : 0.0);
+                    }
+                    std::fflush(stderr);
+                    return true;
+                };
+
+                hooks.isStreamActive = [this]() -> std::optional<bool>
+                {
+                    if (stream == nullptr)
+                        return false;
+                    const PaError active = Pa_IsStreamActive(stream);
+                    if (active < 0)
+                        return std::nullopt;
+                    return active == 1;
+                };
+
+                hooks.isStreamStopped = [this]() -> std::optional<bool>
+                {
+                    if (stream == nullptr)
+                        return true;
+                    const PaError stopped = Pa_IsStreamStopped(stream);
+                    if (stopped < 0)
+                        return std::nullopt;
+                    return stopped == 1;
+                };
+
+                hooks.stopAttempt = [this]
+                {
+                    if (! streamStarted || stream == nullptr)
+                        return true;
+                    const PaError err = Pa_StopStream(stream);
+                    if (err != paNoError)
+                    {
+                        std::fprintf(stderr, "soundor-vst3-host: Pa_StopStream failed: %s\n", paErrorText(err).c_str());
+                        return false;
+                    }
+                    streamStarted = false;
+                    return true;
+                };
+
+                hooks.abortAttempt = [this]
+                {
+                    if (stream == nullptr)
+                        return true;
+                    const PaError err = Pa_AbortStream(stream);
+                    if (err != paNoError)
+                    {
+                        std::fprintf(stderr, "soundor-vst3-host: Pa_AbortStream failed: %s\n",
+                                     paErrorText(err).c_str());
+                        return false;
+                    }
+                    streamStarted = false;
+                    return true;
+                };
+
+                hooks.closeAttempt = [this](bool& preserved)
+                {
+                    if (stream == nullptr)
+                        return true;
+                    const PaError err = Pa_CloseStream(stream);
+                    preserved = SoundorAsioPreserved();
+                    if (err != paNoError || preserved)
+                    {
+                        std::fprintf(stderr, "soundor-vst3-host: Pa_CloseStream failed: %s\n",
+                                     paErrorText(err).c_str());
+                        return false;
+                    }
+                    stream = nullptr;
+                    streamStarted = false;
+                    return true;
+                };
+
+                hooks.destroyAttemptState = [this]
+                {
+                    logAttemptStats();
+                    state.reset();
+                };
+
+                hooks.generation = [] { return SoundorAsioGeneration(); };
+                hooks.isBackendPreserved = [] { return SoundorAsioPreserved(); };
+
+                hooks.queryLiveRate = [](double& liveRate)
+                {
+                    ASIOSampleRate rate = 0.0;
+                    const ASIOError rc = ASIOGetSampleRate(&rate);
+                    if (rc != ASE_OK || ! std::isfinite(rate) || rate <= 0.0)
+                        return false;
+                    liveRate = rate;
+                    return true;
+                };
+
+                hooks.refreshLiveReport = [this](StreamReport& report)
+                {
+                    ASIOSampleRate rate = 0.0;
+                    if (ASIOGetSampleRate(&rate) == ASE_OK && std::isfinite(rate) && rate > 0.0)
+                        report.rate = rate;
+                    const unsigned long df = SoundorAsioDriverFrames();
+                    if (df > 0)
+                        report.driverFrames = df;
+                    const bool latencyValid = SoundorAsioLatencyValid();
+                    if (stream != nullptr)
+                    {
+                        if (const PaStreamInfo* info = Pa_GetStreamInfo(stream); info != nullptr)
+                        {
+                            report.inputMs = sanitizeLatencyMs(info->inputLatency, latencyValid);
+                            report.outputMs = sanitizeLatencyMs(info->outputLatency, latencyValid);
+                        }
+                    }
+                    if (plugin)
+                        report.pluginSamples = plugin->latencySamples();
+                    return true;
+                };
+
+                hooks.openControlPanel = [](std::string& error)
+                {
+                    const ASIOError rc = ASIOControlPanel();
+                    if (rc != ASE_OK && rc != ASE_SUCCESS)
+                    {
+                        error = "ASIOControlPanel failed (code " + std::to_string(rc) + ")";
+                        return false;
+                    }
+                    return true;
+                };
+
+                hooks.save = [this](const AudioSettings& settings, std::string& error)
+                {
+                    if (settingsPath.empty())
+                    {
+                        error = "LOCALAPPDATA is not set; cannot determine settings path";
+                        return false;
+                    }
+                    try
+                    {
+                        saveSettings(settingsPath, settings);
+                        return true;
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        error = ex.what();
+                        return false;
+                    }
+                };
+
+                hooks.nowMs = [this]
+                {
+                    return static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - epoch)
+                            .count());
+                };
+
+                hooks.onFatalShutdown = [this]
+                {
+                    queuedAlive.store(false, std::memory_order_release);
+                    if (loop)
+                        loop->quit();
+                };
+
+                hooks.cancelTimer = [this]
+                {
+                    if (loop && watchdogTimerId != 0)
+                    {
+                        loop->removeTimer(watchdogTimerId);
+                        watchdogTimerId = 0;
+                    }
+                };
+
+                hooks.closeEditor = [this]
+                {
+                    if (plugin && plugin->editorOpen())
+                        plugin->closeEditor();
+                    editorHwnd = nullptr;
+                };
+
+                hooks.destroyPlugin = [this] { plugin.reset(); };
+
+                hooks.terminateAudioBackend = [this]
+                {
+                    if (paInitialized)
+                    {
+                        Pa_Terminate();
+                        paInitialized = false;
+                    }
+                };
+
+                hooks.uninitOle = [this]
+                {
+                    if (oleInitialized)
+                    {
+                        OleUninitialize();
+                        oleInitialized = false;
+                    }
+                };
+
+                controller = std::make_unique<AsioSessionController>(std::move(hooks));
+                watchdogTimerId = loop->addTimer(100,
+                                                 [this]
+                                                 {
+                                                     if (! queuedAlive.load(std::memory_order_acquire) || ! controller)
+                                                         return;
+                                                     controller->tick();
+                                                 });
+                return true;
+            }
+        };
+
+        void retainPreservedPlayer(std::unique_ptr<AsioPlayer> player)
+        {
+            static std::mutex mu;
+            static std::vector<std::unique_ptr<AsioPlayer>> retained;
+            const std::scoped_lock lock(mu);
+            retained.push_back(std::move(player));
         }
 
         int runAsioList()
@@ -319,384 +896,47 @@ namespace soundor::vst3host
             return 0;
         }
 
-        int runAsioPlay(const Play& play)
+        int runAsioSession(const std::string& bundle, const AudioSettings& initial, bool persistConfirmed,
+                           std::optional<std::string> initialInvalidError)
         {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             ensureCpuRendererIfUnset();
-            const HRESULT oleResult = OleInitialize(nullptr);
-            bool oleInitialized = SUCCEEDED(oleResult);
-            bool paInitialized = false;
-            bool streamStarted = false;
 
-            auto loop = EventLoop::create(true);
-            auto state = std::make_unique<AsioCallbackState>();
-            auto queuedAlive = std::make_shared<std::atomic<bool>>(true);
-            std::unique_ptr<Plugin> plugin;
+            auto player = std::make_unique<AsioPlayer>();
+            player->bundlePath = bundle;
+            player->settingsPath = defaultAsioSettingsPath();
+            player->init(persistConfirmed);
 
-            SelectedAsioDevice selected;
-            double currentRate = 0.0;
-            double reportedRate = 0.0;
-            double reportedInputLatencySec = 0.0;
-            double reportedOutputLatencySec = 0.0;
-            long minBuf = 0;
-            long maxBuf = 0;
-            long prefBuf = 0;
-            long gran = 0;
-            bool hasBufInfo = false;
-            uint32 pluginLatencySamples = 0;
-            std::string pluginName;
-
-            PaStream* stream = nullptr;
-            EventLoop::Id watchdogTimerId = 0;
-            std::function<void()> onEditorClosed;
-            std::chrono::steady_clock::time_point startTime {};
-
-            AsioSessionHooks hooks;
-            hooks.gate = &state->gate;
-            hooks.stats = &state->stats;
-            hooks.firstCallbackTimeoutMs = 5000;
-
-            hooks.initAudioBackend = [&](std::string& error)
+            if (initialInvalidError.has_value())
             {
-                const PaError initErr = Pa_Initialize();
-                if (initErr != paNoError)
-                {
-                    error = "PortAudio initialization failed: " + paErrorText(initErr);
-                    return false;
-                }
-                paInitialized = true;
-                if (Pa_HostApiTypeIdToHostApiIndex(paASIO) < 0)
-                {
-                    error = "PortAudio ASIO host API is unavailable in this build";
-                    return false;
-                }
-                try
-                {
-                    const auto allDevices = enumeratePortAudioDevices();
-                    selected = selectAsioDevice(allDevices, play.driver, play.input);
-                }
-                catch (const std::exception& e)
-                {
-                    error = e.what();
-                    return false;
-                }
-
-                hasBufInfo = PaAsio_GetAvailableBufferSizes(static_cast<PaDeviceIndex>(selected.index), &minBuf,
-                                                            &maxBuf, &prefBuf, &gran)
-                             == paNoError;
-
-                return queryCurrentAsioSampleRate(selected.name, currentRate, error);
-            };
-
-            hooks.openStream = [&](std::string& error)
-            {
-                PaStreamParameters inParams {};
-                inParams.device = static_cast<PaDeviceIndex>(selected.index);
-                inParams.channelCount = selected.inputChannelCount;
-                inParams.sampleFormat = paFloat32 | paNonInterleaved;
-                inParams.suggestedLatency = static_cast<double>(play.frames) / currentRate;
-
-                PaStreamParameters outParams {};
-                outParams.device = static_cast<PaDeviceIndex>(selected.index);
-                outParams.channelCount = selected.outputChannelCount;
-                outParams.sampleFormat = paFloat32 | paNonInterleaved;
-                outParams.suggestedLatency = static_cast<double>(play.frames) / currentRate;
-
-                const PaError formatErr = Pa_IsFormatSupported(&inParams, &outParams, currentRate);
-                if (formatErr != paFormatIsSupported)
-                {
-                    error = "ASIO driver \"" + selected.name + "\" rejected duplex float32 format at current rate "
-                            + std::to_string(currentRate) + " Hz: " + paErrorText(formatErr);
-                    return false;
-                }
-
-                state->requestedFrames = static_cast<size_t>(play.frames);
-                state->renderState.capacity = static_cast<size_t>(play.frames);
-                state->renderState.gain = 0.0F;
-                state->inputChannelCount = static_cast<size_t>(selected.inputChannelCount);
-                state->outputChannelCount = static_cast<size_t>(selected.outputChannelCount);
-                state->inputChannelIndex = selected.inputChannelIndex;
-
-                const PaError openErr =
-                    Pa_OpenStream(&stream, &inParams, &outParams, currentRate, static_cast<unsigned long>(play.frames),
-                                  paNoFlag, &paAsioCallback, state.get());
-                if (openErr != paNoError || stream == nullptr)
-                {
-                    error = "failed to open ASIO duplex stream on \"" + selected.name + "\": " + paErrorText(openErr);
-                    return false;
-                }
-
-                const PaStreamInfo* info = Pa_GetStreamInfo(stream);
-                if (info == nullptr || ! std::isfinite(info->sampleRate) || info->sampleRate <= 0.0)
-                {
-                    error = "ASIO stream did not report a valid sample rate";
-                    return false;
-                }
-                if (std::fabs(info->sampleRate - currentRate) > 1e-3)
-                {
-                    error = "ASIO stream reported sample rate " + std::to_string(info->sampleRate)
-                            + " Hz, differing from driver current rate " + std::to_string(currentRate) + " Hz";
-                    return false;
-                }
-
-                reportedRate = info->sampleRate;
-                reportedInputLatencySec = info->inputLatency;
-                reportedOutputLatencySec = info->outputLatency;
-                return true;
-            };
-
-            hooks.loadPlugin = [&](std::string& error)
-            {
-                try
-                {
-                    PluginCallbacks callbacks;
-                    callbacks.emit = [queuedAlive, &onEditorClosed](const std::string& event, const Json& /*params*/)
-                    {
-                        if (! queuedAlive->load(std::memory_order_acquire))
-                            return;
-                        if (event == "editorClosed" && onEditorClosed)
-                            onEditorClosed();
-                    };
-                    callbacks.createWindow = [&loop](const std::string& title, int width, int height,
-                                                     EditorWindow::Callbacks windowCallbacks, std::string& winError)
-                    { return EditorWindow::create(*loop, title, width, height, std::move(windowCallbacks), winError); };
-
-                    plugin = std::make_unique<Plugin>(*loop, true, std::move(callbacks));
-
-                    Setup setup;
-                    setup.sampleRate = reportedRate;
-                    setup.blockSize = static_cast<int32>(state->renderState.capacity);
-                    setup.processMode = Vst::kRealtime;
-                    setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
-                    setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
-
-                    plugin->load(play.bundle, "", "", setup);
-                    if (plugin->mainInputChannels() != 1 || plugin->mainOutputChannels() != 2)
-                    {
-                        error = "plugin \"" + plugin->name() + "\" negotiated "
-                                + std::to_string(plugin->mainInputChannels()) + " input(s) and "
-                                + std::to_string(plugin->mainOutputChannels())
-                                + " output(s); mono-to-stereo layout is required";
-                        return false;
-                    }
-
-                    const auto inBuses = plugin->inputBusChannels();
-                    const auto outBuses = plugin->outputBusChannels();
-                    state->job.inputs.assign(inBuses.size(), {});
-                    for (size_t bus = 0; bus < inBuses.size(); ++bus)
-                        state->job.inputs[bus].assign(static_cast<size_t>(std::max<int32>(inBuses[bus], 0)), nullptr);
-                    state->job.outputChannels.assign(outBuses.size(), 0);
-                    if (! outBuses.empty())
-                        state->job.outputChannels[0] = 2;
-                    state->job.output.resize(state->renderState.capacity * 2 * sizeof(float));
-                    state->job.outputChanges.reserve(64);
-                    state->job.outputEvents.reserve(64);
-                    state->job.warnings.reserve(16);
-                    state->plugin = plugin.get();
-
-                    pluginName = plugin->name();
-                    pluginLatencySamples = plugin->latencySamples();
-                    return true;
-                }
-                catch (const std::exception& e)
-                {
-                    error = e.what();
-                    return false;
-                }
-            };
-
-            hooks.openEditor = [&](std::function<void()> onClosed, std::string& error)
-            {
-                onEditorClosed = std::move(onClosed);
-                try
-                {
-                    plugin->openEditor(std::nullopt);
-                    return true;
-                }
-                catch (const std::exception& e)
-                {
-                    error = e.what();
-                    return false;
-                }
-            };
-
-            hooks.startStream = [&](std::string& error)
-            {
-                const PaError startErr = Pa_StartStream(stream);
-                if (startErr != paNoError)
-                {
-                    error = "failed to start ASIO stream on \"" + selected.name + "\": " + paErrorText(startErr);
-                    return false;
-                }
-                streamStarted = true;
-                startTime = std::chrono::steady_clock::now();
-
-                std::fprintf(stderr,
-                             "ASIO live started: plugin=\"%s\" driver=\"%s\" input=%d (opened %d in / %d out)\n"
-                             "  rate=%.1f Hz (driver current %.1f Hz), requestedFrames=%d",
-                             pluginName.c_str(), selected.name.c_str(), play.input, selected.inputChannelCount,
-                             selected.outputChannelCount, reportedRate, currentRate, play.frames);
-                if (hasBufInfo)
-                {
-                    std::fprintf(stderr, ", driverBuffers=%ld..%ld (preferred=%ld, granularity=%ld)", minBuf, maxBuf,
-                                 prefBuf, gran);
-                }
-                std::fprintf(stderr,
-                             "\n  reportedLatency: in=%.2f ms (%.1f frames), out=%.2f ms (%.1f frames), "
-                             "pluginLatency=%u samples (%.2f ms)\n",
-                             reportedInputLatencySec * 1000.0, reportedInputLatencySec * reportedRate,
-                             reportedOutputLatencySec * 1000.0, reportedOutputLatencySec * reportedRate,
-                             static_cast<unsigned>(pluginLatencySamples),
-                             reportedRate > 0.0 ? (1000.0 * static_cast<double>(pluginLatencySamples) / reportedRate)
-                                                : 0.0);
-                std::fflush(stderr);
-                return true;
-            };
-
-            hooks.startTimer = [&](std::function<void()> onTick)
-            { watchdogTimerId = loop->addTimer(100, std::move(onTick)); };
-            hooks.cancelTimer = [&]
-            {
-                if (watchdogTimerId != 0)
-                {
-                    loop->removeTimer(watchdogTimerId);
-                    watchdogTimerId = 0;
-                }
-            };
-            hooks.elapsedMsSinceStart = [&]
-            {
-                return static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime)
-                        .count());
-            };
-            hooks.runLoop = [&] { loop->run(); };
-            hooks.quitLoop = [&] { loop->quit(); };
-
-            hooks.invalidateQueuedWork = [&]
-            {
-                queuedAlive->store(false, std::memory_order_release);
-                onEditorClosed = nullptr;
-            };
-            hooks.closeEditor = [&]
-            {
-                if (plugin && plugin->editorOpen())
-                    plugin->closeEditor();
-            };
-            hooks.stopStream = [&]
-            {
-                if (! streamStarted || stream == nullptr)
-                    return true;
-                const PaError err = Pa_StopStream(stream);
-                if (err != paNoError)
-                {
-                    std::fprintf(stderr, "soundor-vst3-host: Pa_StopStream failed: %s\n", paErrorText(err).c_str());
-                    return false;
-                }
-                streamStarted = false;
-                return true;
-            };
-            hooks.closeStream = [&]
-            {
-                if (stream == nullptr)
-                    return true;
-                const PaError err = Pa_CloseStream(stream);
-                if (err != paNoError)
-                {
-                    std::fprintf(stderr, "soundor-vst3-host: Pa_CloseStream failed: %s\n", paErrorText(err).c_str());
-                    return false;
-                }
-                stream = nullptr;
-                return true;
-            };
-
-            // Snapshot stats before state is destroyed on clean shutdown.
-            uint64_t callbacks = 0;
-            uint64_t minFrames = 0;
-            uint64_t maxFrames = 0;
-            uint64_t lastFrames = 0;
-            uint64_t mismatched = 0;
-            uint64_t inputOverflows = 0;
-            uint64_t outputUnderflows = 0;
-            uint64_t hostSkips = 0;
-            uint64_t hostErrors = 0;
-            auto snapshotStats = [&]
-            {
-                callbacks = state->stats.callbacks.load(std::memory_order_relaxed);
-                minFrames = callbacks > 0 ? state->stats.minFrames.load(std::memory_order_relaxed) : 0;
-                maxFrames = state->stats.maxFrames.load(std::memory_order_relaxed);
-                lastFrames = state->stats.lastFrames.load(std::memory_order_relaxed);
-                mismatched = state->stats.mismatchedFrameCallbacks.load(std::memory_order_relaxed);
-                inputOverflows = state->stats.inputOverflows.load(std::memory_order_relaxed);
-                outputUnderflows = state->stats.outputUnderflows.load(std::memory_order_relaxed);
-                hostSkips = state->stats.hostSkips.load(std::memory_order_relaxed);
-                hostErrors = state->stats.hostErrors.load(std::memory_order_relaxed);
-            };
-
-            hooks.destroyCallbackState = [&]
-            {
-                if (state)
-                {
-                    snapshotStats();
-                    state.reset();
-                }
-            };
-            hooks.destroyPlugin = [&] { plugin.reset(); };
-            hooks.terminateAudioBackend = [&]
-            {
-                if (paInitialized)
-                {
-                    Pa_Terminate();
-                    paInitialized = false;
-                }
-            };
-            hooks.uninitOle = [&]
-            {
-                if (oleInitialized)
-                {
-                    OleUninitialize();
-                    oleInitialized = false;
-                }
-            };
-
-            AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-
-            if (result.preservedCallbackResources)
-            {
-                if (state)
-                    snapshotStats();
-                // Retain callback-owned resources for process lifetime when
-                // stop/close failed so an in-flight or late driver callback
-                // cannot touch freed memory.
-                static auto* const preserved = new std::vector<void*>();
-                if (state)
-                    preserved->push_back(state.release());
-                if (plugin)
-                    preserved->push_back(plugin.release());
-            }
-            else if (state)
-            {
-                snapshotStats();
+                player->controller->refreshDeviceList();
+                player->controller->setIdleError(*initialInvalidError);
+                std::fprintf(stderr, "soundor-vst3-host: saved ASIO settings invalid: %s\n",
+                             initialInvalidError->c_str());
+                player->controller->shutdown();
+                return 1;
             }
 
+            player->controller->apply(initial);
+            if (const auto* idle = std::get_if<Idle>(&player->controller->playback()))
+            {
+                std::fprintf(stderr, "soundor-vst3-host: %s\n", idle->error.c_str());
+                player->controller->shutdown();
+                return 1;
+            }
+
+            if (! player->controller->exitRequested())
+                player->loop->run();
+
+            player->controller->shutdown();
+            const AsioSessionResult result = player->controller->result();
             if (! result.error.empty())
                 std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
-
-            if (reportedRate > 0.0)
+            if (std::holds_alternative<Preserved>(player->controller->playback()) || result.preservedCallbackResources)
             {
-                std::fprintf(
-                    stderr,
-                    "ASIO live summary: callbacks=%llu requestedFrames=%d observedFrames=%llu..%llu "
-                    "(last=%llu, mismatched=%llu)\n"
-                    "  driverXruns: inputOverflows=%llu outputUnderflows=%llu\n"
-                    "  hostEvents: contentionSkips=%llu callbackErrors=%llu preservedResources=%s\n",
-                    static_cast<unsigned long long>(callbacks), play.frames, static_cast<unsigned long long>(minFrames),
-                    static_cast<unsigned long long>(maxFrames), static_cast<unsigned long long>(lastFrames),
-                    static_cast<unsigned long long>(mismatched), static_cast<unsigned long long>(inputOverflows),
-                    static_cast<unsigned long long>(outputUnderflows), static_cast<unsigned long long>(hostSkips),
-                    static_cast<unsigned long long>(hostErrors), result.preservedCallbackResources ? "true" : "false");
+                retainPreservedPlayer(std::move(player));
+                return result.exitCode != 0 ? result.exitCode : 1;
             }
-            std::fflush(stderr);
             return result.exitCode;
         }
     } // namespace
@@ -705,6 +945,23 @@ namespace soundor::vst3host
     {
         if (std::holds_alternative<List>(request))
             return runAsioList();
-        return runAsioPlay(std::get<Play>(request));
+        if (const auto* play = std::get_if<Play>(&request))
+        {
+            const AudioSettings initial {
+                .driver = play->driver,
+                .input = play->input,
+                .firstOutput = 1,
+                .frames = play->frames,
+            };
+            return runAsioSession(play->bundle, initial, false, std::nullopt);
+        }
+        const auto& restore = std::get<Restore>(request);
+        const std::filesystem::path path = defaultAsioSettingsPath();
+        const Saved saved = path.empty() ? Saved { Missing {} } : readSettings(path);
+        const AudioSettings initial = resolve(restore, saved);
+        std::optional<std::string> invalidError;
+        if (const auto* inv = std::get_if<Invalid>(&saved))
+            invalidError = inv->error;
+        return runAsioSession(restore.bundle, initial, true, std::move(invalidError));
     }
 } // namespace soundor::vst3host

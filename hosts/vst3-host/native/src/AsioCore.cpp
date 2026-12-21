@@ -535,78 +535,637 @@ namespace soundor::vst3host
         return true;
     }
 
+    std::optional<double> totalLatencyMs(const StreamReport& report) noexcept
+    {
+        if (! report.inputMs.has_value() || ! report.outputMs.has_value())
+            return std::nullopt;
+        if (! std::isfinite(*report.inputMs) || ! std::isfinite(*report.outputMs) || *report.inputMs < 0.0
+            || *report.outputMs < 0.0)
+            return std::nullopt;
+        return *report.inputMs + *report.outputMs;
+    }
+
+    std::vector<int> availableOutputPairStarts(const AsioDeviceDescriptor& device)
+    {
+        std::vector<int> starts;
+        if (! device.isAsio || device.maxOutputChannels < 2)
+            return starts;
+        for (int first = 1; first <= device.maxOutputChannels - 1; first += 2)
+            starts.push_back(first);
+        return starts;
+    }
+
+    const AsioDeviceDescriptor* findUniqueAsioDevice(std::span<const AsioDeviceDescriptor> devices,
+                                                     std::string_view driverName) noexcept
+    {
+        if (driverName.empty())
+            return nullptr;
+        const AsioDeviceDescriptor* match = nullptr;
+        size_t count = 0;
+        for (const auto& device : devices)
+        {
+            if (device.isAsio && device.name == driverName)
+            {
+                match = &device;
+                ++count;
+            }
+        }
+        return count == 1 ? match : nullptr;
+    }
+
+    bool isDraftValid(const AudioSettings& draft, std::span<const AsioDeviceDescriptor> devices) noexcept
+    {
+        if (draft.frames < minAsioFrames || draft.frames > maxAsioFrames)
+            return false;
+        if (draft.input < minAsioInput || draft.input > maxAsioInput)
+            return false;
+        if (draft.firstOutput < 1 || (draft.firstOutput % 2) != 1)
+            return false;
+        const AsioDeviceDescriptor* dev = findUniqueAsioDevice(devices, draft.driver);
+        if (dev == nullptr || dev->index < 0)
+            return false;
+        return dev->maxInputChannels >= draft.input && dev->maxOutputChannels >= 2
+               && draft.firstOutput <= dev->maxOutputChannels - 1;
+    }
+
+    DialogActions dialogActions(const AsioSessionController& controller, const AudioSettings& draft) noexcept
+    {
+        DialogActions actions {};
+        if (controller.busy() || std::holds_alternative<Preserved>(controller.playback())
+            || std::holds_alternative<Closed>(controller.playback()))
+        {
+            actions.canCancel = ! controller.busy();
+            return actions;
+        }
+        actions.canCancel = true;
+        actions.canApply = isDraftValid(draft, controller.devices());
+        actions.canRetry = std::holds_alternative<Idle>(controller.playback());
+        if (const auto* playing = std::get_if<Playing>(&controller.playback()))
+            actions.canOpenPanel = (playing->current.driver == draft.driver);
+        return actions;
+    }
+
     AsioSessionController::AsioSessionController(AsioSessionHooks hooks) : hooks_(std::move(hooks)) {}
 
-    AsioSessionResult AsioSessionController::run()
+    std::optional<StreamReport> AsioSessionController::report() const noexcept
     {
+        if (! active_.has_value())
+            return std::nullopt;
+        if (std::holds_alternative<Playing>(playback_) || std::holds_alternative<Starting>(playback_))
+            return active_->report;
+        return std::nullopt;
+    }
+
+    void AsioSessionController::setIdleError(std::string error)
+    {
+        if (std::holds_alternative<Idle>(playback_))
+        {
+            playback_ = Idle { .error = std::move(error) };
+            notifyStateChanged();
+        }
+    }
+
+    void AsioSessionController::refreshDeviceList()
+    {
+        if (inTransition_ || inPanel_ || exitLatched_ || shutdownDone_ || ! std::holds_alternative<Idle>(playback_))
+            return;
+        if (! hooks_.refreshDevices)
+            return;
+        std::vector<AsioDeviceDescriptor> refreshed;
         std::string error;
-        auto fail = [&](const char* fallback) -> AsioSessionResult
+        if (hooks_.refreshDevices(refreshed, error))
         {
+            devices_ = std::move(refreshed);
+        }
+        else
+        {
+            devices_.clear();
+            if (! error.empty())
+                playback_ = Idle { .error = std::move(error) };
+        }
+        notifyStateChanged();
+    }
+
+    void AsioSessionController::notifyStateChanged()
+    {
+        if (hooks_.onStateChanged)
+            hooks_.onStateChanged();
+    }
+
+    void AsioSessionController::enterIdle(std::string error)
+    {
+        savePending_ = false;
+        fromInvalidation_ = false;
+        playback_ = Idle { .error = std::move(error) };
+        notifyStateChanged();
+    }
+
+    void AsioSessionController::enterPreserved(std::string error)
+    {
+        savePending_ = false;
+        fromInvalidation_ = false;
+        result_.preservedCallbackResources = true;
+        if (result_.exitCode == 0)
             result_.exitCode = 1;
-            result_.error = error.empty() ? fallback : error;
-            shutdown();
-            return result_;
-        };
+        if (result_.error.empty())
+            result_.error = error;
+        playback_ = Preserved { .error = std::move(error) };
+        exitLatched_ = true;
+        if (hooks_.cancelTimer)
+            hooks_.cancelTimer();
+        if (hooks_.onFatalShutdown)
+            hooks_.onFatalShutdown();
+        notifyStateChanged();
+    }
 
-        if (hooks_.initAudioBackend)
+    bool AsioSessionController::teardownActiveAttempt(bool isAbortPath)
+    {
+        if (! active_.has_value())
         {
-            audioBackendEntered_ = true;
-            if (! hooks_.initAudioBackend(error))
-                return fail("failed to initialize ASIO audio backend");
-        }
-
-        if (hooks_.openStream)
-        {
-            streamOpenEntered_ = true;
-            if (! hooks_.openStream(error))
-                return fail("failed to open ASIO stream");
-        }
-
-        if (hooks_.loadPlugin)
-        {
-            pluginLoadEntered_ = true;
-            if (! hooks_.loadPlugin(error))
-                return fail("failed to load VST3 plugin");
-        }
-
-        if (hooks_.openEditor)
-        {
-            editorOpenEntered_ = true;
-            auto onClosed = [this, alive = alive_]
+            if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
             {
-                if (alive->load(std::memory_order_acquire))
-                    requestClose();
-            };
-            if (! hooks_.openEditor(std::move(onClosed), error))
-                return fail("failed to open plugin editor");
-        }
-
-        if (! exitLatched_)
-        {
-            if (hooks_.startStream)
-            {
-                streamStartEntered_ = true;
-                if (! hooks_.startStream(error))
-                    return fail("failed to start ASIO stream");
+                enterPreserved("ASIO backend entered preserved state");
+                return false;
             }
+            return true;
+        }
 
-            if (hooks_.startTimer)
+        if (active_->stats != nullptr)
+            active_->stats->muted.store(true, std::memory_order_release);
+        if (active_->gate != nullptr)
+            active_->gate->beginShutdown();
+
+        if (active_->startAttempted)
+        {
+            if (isAbortPath)
             {
-                timerStarted_ = true;
-                hooks_.startTimer(
-                    [this, alive = alive_]
+                const std::optional<bool> stopped =
+                    hooks_.isStreamStopped ? hooks_.isStreamStopped() : std::optional<bool>(false);
+                if (! stopped.has_value())
+                {
+                    enterPreserved("ASIO stream stop state unknown after failed start; preserving resources");
+                    return false;
+                }
+                if (! *stopped)
+                {
+                    const bool aborted = hooks_.abortAttempt ? hooks_.abortAttempt() : false;
+                    if (! aborted)
                     {
-                        if (alive->load(std::memory_order_acquire))
-                            onWatchdogTick();
-                    });
+                        enterPreserved("failed to abort ASIO stream after failed start; preserving resources");
+                        return false;
+                    }
+                }
             }
-
-            if (! exitLatched_ && hooks_.runLoop)
-                hooks_.runLoop();
+            else
+            {
+                const bool stopped = hooks_.stopAttempt ? hooks_.stopAttempt() : true;
+                if (! stopped)
+                {
+                    enterPreserved("failed to stop ASIO stream cleanly; preserving callback-owned resources");
+                    return false;
+                }
+            }
         }
 
-        shutdown();
-        return result_;
+        bool closePreserved = false;
+        const bool closed = hooks_.closeAttempt ? hooks_.closeAttempt(closePreserved) : true;
+        if (! closed || closePreserved || (hooks_.isBackendPreserved && hooks_.isBackendPreserved()))
+        {
+            enterPreserved("failed to close ASIO stream cleanly; preserving callback-owned resources");
+            return false;
+        }
+
+        if (active_->startAttempted && active_->gate != nullptr)
+        {
+            if (hooks_.beforeGateDrain)
+                hooks_.beforeGateDrain();
+            active_->gate->waitForCallbacksToFinish();
+        }
+
+        if (hooks_.destroyAttemptState)
+            hooks_.destroyAttemptState();
+        active_.reset();
+        return true;
+    }
+
+    void AsioSessionController::handleCandidateFailure(const std::optional<AudioSettings>& rollback, std::string error)
+    {
+        if (std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
+            return;
+
+        if (rollback.has_value())
+        {
+            const std::string primaryError = std::move(error);
+            startCandidate(*rollback, std::nullopt, false, false);
+            if (auto* idle = std::get_if<Idle>(&playback_))
+            {
+                idle->error = primaryError + " (rollback also failed: " + idle->error + ')';
+                notifyStateChanged();
+            }
+            else if (std::holds_alternative<Starting>(playback_))
+            {
+                lastPanelError_ = primaryError + " (reverted to previous settings)";
+                notifyStateChanged();
+            }
+            return;
+        }
+
+        enterIdle(std::move(error));
+    }
+
+    void AsioSessionController::startCandidate(const AudioSettings& candidate, std::optional<AudioSettings> rollback,
+                                               bool saveOnConfirm, bool fromInvalidation)
+    {
+        if (std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
+            return;
+
+        if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+        {
+            enterPreserved("ASIO backend entered preserved state");
+            return;
+        }
+
+        std::string error;
+        if (hooks_.refreshDevices)
+        {
+            std::vector<AsioDeviceDescriptor> refreshed;
+            if (! hooks_.refreshDevices(refreshed, error))
+            {
+                devices_.clear();
+                handleCandidateFailure(rollback,
+                                       error.empty() ? "failed to refresh ASIO device list" : std::move(error));
+                return;
+            }
+            devices_ = std::move(refreshed);
+        }
+
+        SelectedAsioDevice selected;
+        std::array<int, 2> selectors { 0, 1 };
+        try
+        {
+            if (candidate.frames < minAsioFrames || candidate.frames > maxAsioFrames)
+                throw std::invalid_argument("frames must be between 16 and 16384");
+            selected = selectAsioDevice(devices_, candidate.driver, candidate.input);
+            const AsioDeviceDescriptor* descriptor = findUniqueAsioDevice(devices_, candidate.driver);
+            if (descriptor == nullptr)
+                throw std::runtime_error("ASIO driver \"" + candidate.driver + "\" was not found");
+            selectors = outputSelectors(*descriptor, candidate.firstOutput);
+        }
+        catch (const std::exception& ex)
+        {
+            handleCandidateFailure(rollback, ex.what());
+            return;
+        }
+
+        const unsigned long preOpenGen = hooks_.generation ? hooks_.generation() : 0UL;
+        AsioAttempt attempt;
+        attempt.id = nextAttemptId_++;
+        attempt.startGeneration = preOpenGen;
+
+        bool openPreserved = false;
+        if (hooks_.openAttempt && ! hooks_.openAttempt(candidate, selected, selectors, attempt, openPreserved, error))
+        {
+            if (openPreserved || (hooks_.isBackendPreserved && hooks_.isBackendPreserved()))
+            {
+                enterPreserved(error.empty() ? "ASIO stream open disposal failed; preserving resources"
+                                             : std::move(error));
+                return;
+            }
+            handleCandidateFailure(rollback, error.empty() ? "failed to open ASIO stream" : std::move(error));
+            return;
+        }
+
+        active_ = attempt;
+
+        if (hooks_.preparePlugin && ! hooks_.preparePlugin(active_->report, candidate, *active_, error))
+        {
+            if (! teardownActiveAttempt(false))
+                return;
+            handleCandidateFailure(rollback, error.empty() ? "failed to configure VST3 plugin" : std::move(error));
+            return;
+        }
+
+        if (hooks_.generation && hooks_.generation() != active_->startGeneration)
+        {
+            if (! teardownActiveAttempt(false))
+                return;
+            handleCandidateFailure(rollback, "ASIO driver configuration changed before stream start");
+            return;
+        }
+
+        active_->startAttempted = true;
+        if (hooks_.startAttempt && ! hooks_.startAttempt(*active_, error))
+        {
+            if (! teardownActiveAttempt(true))
+                return;
+            handleCandidateFailure(rollback, error.empty() ? "failed to start ASIO stream" : std::move(error));
+            return;
+        }
+
+        const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
+        active_->startedAtMs = now;
+        active_->lastProgressAtMs = now;
+        active_->lastProcessedBlocks = 0;
+        savePending_ = saveOnConfirm;
+        fromInvalidation_ = fromInvalidation;
+        playback_ = Starting { .candidate = candidate, .rollback = std::move(rollback) };
+        notifyStateChanged();
+    }
+
+    void AsioSessionController::apply(const AudioSettings& candidate)
+    {
+        if (inTransition_ || inPanel_ || exitLatched_ || shutdownDone_ || std::holds_alternative<Preserved>(playback_)
+            || std::holds_alternative<Closed>(playback_))
+            return;
+
+        struct TransitionGuard
+        {
+            bool& flag;
+            ~TransitionGuard() noexcept { flag = false; }
+        } guard { .flag = inTransition_ };
+        inTransition_ = true;
+        fromInvalidation_ = false;
+        lastPanelError_.clear();
+        lastSaveError_.clear();
+
+        if (const auto* playing = std::get_if<Playing>(&playback_))
+        {
+            // Validate cached selection before disrupting active audio.
+            try
+            {
+                if (candidate.frames < minAsioFrames || candidate.frames > maxAsioFrames)
+                    throw std::invalid_argument("frames must be between 16 and 16384");
+                (void)selectAsioDevice(devices_, candidate.driver, candidate.input);
+                const AsioDeviceDescriptor* descriptor = findUniqueAsioDevice(devices_, candidate.driver);
+                if (descriptor == nullptr)
+                    throw std::runtime_error("ASIO driver \"" + candidate.driver + "\" was not found");
+                (void)outputSelectors(*descriptor, candidate.firstOutput);
+            }
+            catch (const std::exception& ex)
+            {
+                lastPanelError_ = ex.what();
+                notifyStateChanged();
+                return;
+            }
+
+            const AudioSettings previous = playing->current;
+            if (! teardownActiveAttempt(false))
+                return;
+            startCandidate(candidate, previous, hooks_.persistConfirmed, false);
+            return;
+        }
+
+        if (std::holds_alternative<Starting>(playback_) && ! teardownActiveAttempt(false))
+            return;
+
+        startCandidate(candidate, std::nullopt, hooks_.persistConfirmed, false);
+    }
+
+    void AsioSessionController::panel(std::string_view driver)
+    {
+        if (inTransition_ || inPanel_ || exitLatched_ || shutdownDone_ || std::holds_alternative<Preserved>(playback_)
+            || std::holds_alternative<Closed>(playback_))
+            return;
+
+        const auto* playing = std::get_if<Playing>(&playback_);
+        if (playing == nullptr || ! active_.has_value() || playing->current.driver != driver)
+        {
+            lastPanelError_ = "ASIO Control Panel requires the selected driver to be actively playing";
+            notifyStateChanged();
+            return;
+        }
+
+        const AudioSettings current = playing->current;
+        inPanel_ = true;
+        fromInvalidation_ = false;
+        panelInvalidated_ = false;
+        panelFatal_ = false;
+        lastPanelError_.clear();
+        notifyStateChanged();
+
+        std::string panelError;
+        const bool panelOk = hooks_.openControlPanel ? hooks_.openControlPanel(panelError) : false;
+        inPanel_ = false;
+        if (! panelOk)
+            lastPanelError_ = panelError.empty() ? "ASIO Control Panel failed" : std::move(panelError);
+
+        if (exitLatched_ || shutdownDone_)
+        {
+            notifyStateChanged();
+            return;
+        }
+
+        if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+        {
+            enterPreserved("ASIO backend entered preserved state during control panel");
+            return;
+        }
+
+        if (! active_.has_value())
+        {
+            notifyStateChanged();
+            return;
+        }
+        AsioAttempt& attempt = *active_;
+
+        bool needsReopen = panelInvalidated_ || panelFatal_;
+        if (! needsReopen && hooks_.generation && hooks_.generation() != attempt.startGeneration)
+            needsReopen = true;
+        if (! needsReopen && attempt.stats != nullptr && attempt.stats->fatalError.load(std::memory_order_acquire))
+            needsReopen = true;
+        if (! needsReopen && hooks_.isStreamActive)
+        {
+            const auto streamActive = hooks_.isStreamActive();
+            if (! streamActive.has_value() || ! *streamActive)
+                needsReopen = true;
+        }
+        if (! needsReopen && hooks_.queryLiveRate)
+        {
+            double liveRate = 0.0;
+            if (! hooks_.queryLiveRate(liveRate) || ! std::isfinite(liveRate) || liveRate <= 0.0
+                || std::fabs(liveRate - attempt.report.rate) > 1e-3)
+                needsReopen = true;
+        }
+
+        if (needsReopen)
+        {
+            if (attempt.stats != nullptr)
+                attempt.stats->muted.store(true, std::memory_order_release);
+            struct TransitionGuard
+            {
+                bool& flag;
+                ~TransitionGuard() noexcept { flag = false; }
+            } guard { .flag = inTransition_ };
+            inTransition_ = true;
+            if (! teardownActiveAttempt(false))
+                return;
+            startCandidate(current, std::nullopt, false, false);
+            return;
+        }
+
+        if (hooks_.refreshLiveReport)
+            hooks_.refreshLiveReport(attempt.report);
+        const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
+        attempt.lastProgressAtMs = now;
+        if (attempt.stats != nullptr)
+            attempt.lastProcessedBlocks = attempt.stats->processedBlocks.load(std::memory_order_relaxed);
+        notifyStateChanged();
+    }
+
+    void AsioSessionController::tick()
+    {
+        if (inTransition_ || exitLatched_ || shutdownDone_ || ! active_.has_value()
+            || std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_)
+            || std::holds_alternative<Idle>(playback_))
+            return;
+
+        if (inPanel_)
+        {
+            if (hooks_.generation && hooks_.generation() != active_->startGeneration)
+                panelInvalidated_ = true;
+            if (hooks_.queryLiveRate)
+            {
+                double liveRate = 0.0;
+                if (! hooks_.queryLiveRate(liveRate) || ! std::isfinite(liveRate) || liveRate <= 0.0
+                    || std::fabs(liveRate - active_->report.rate) > 1e-3)
+                    panelInvalidated_ = true;
+            }
+            if (active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire))
+                panelFatal_ = true;
+            if (hooks_.isStreamActive)
+            {
+                const auto streamActive = hooks_.isStreamActive();
+                if (! streamActive.has_value() || ! *streamActive)
+                    panelFatal_ = true;
+            }
+            return;
+        }
+
+        if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+        {
+            enterPreserved("ASIO backend entered preserved state");
+            return;
+        }
+
+        struct TransitionGuard
+        {
+            bool& flag;
+            ~TransitionGuard() noexcept { flag = false; }
+        } guard { .flag = inTransition_ };
+        inTransition_ = true;
+
+        const bool invalidated = hooks_.generation && hooks_.generation() != active_->startGeneration;
+        const bool fatal = active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire);
+        const std::optional<bool> streamActive =
+            hooks_.isStreamActive ? hooks_.isStreamActive() : std::optional<bool>(true);
+        const bool inactiveOrError = ! streamActive.has_value() || ! *streamActive;
+        const uint64_t processed =
+            active_->stats != nullptr ? active_->stats->processedBlocks.load(std::memory_order_relaxed) : 0;
+        const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
+
+        if (const auto* starting = std::get_if<Starting>(&playback_))
+        {
+            const AudioSettings candidate = starting->candidate;
+            const std::optional<AudioSettings> rollback = starting->rollback;
+
+            if (invalidated)
+            {
+                if (active_->stats != nullptr)
+                    active_->stats->muted.store(true, std::memory_order_release);
+                if (! teardownActiveAttempt(false))
+                    return;
+                handleCandidateFailure(rollback, "ASIO driver configuration changed while starting");
+                return;
+            }
+
+            if (fatal || inactiveOrError)
+            {
+                if (fatal)
+                    result_.callbackFailed = true;
+                if (! teardownActiveAttempt(false))
+                    return;
+                handleCandidateFailure(rollback, fatal ? "ASIO audio callback encountered a fatal error"
+                                                       : "ASIO stream became inactive before audio started");
+                return;
+            }
+
+            if (processed > 0)
+            {
+                const bool shouldSave = savePending_;
+                savePending_ = false;
+                active_->lastProcessedBlocks = processed;
+                active_->lastProgressAtMs = now;
+                playback_ = Playing { .current = candidate };
+                if (shouldSave && hooks_.save)
+                {
+                    std::string saveError;
+                    if (! hooks_.save(candidate, saveError))
+                    {
+                        lastSaveError_ = saveError.empty() ? "failed to save ASIO settings" : std::move(saveError);
+                        if (hooks_.onSaveError)
+                            hooks_.onSaveError();
+                    }
+                }
+                notifyStateChanged();
+                return;
+            }
+
+            if (now >= active_->startedAtMs && (now - active_->startedAtMs) >= hooks_.progressTimeoutMs)
+            {
+                result_.timedOutWaitingForCallback = true;
+                if (! teardownActiveAttempt(false))
+                    return;
+                handleCandidateFailure(rollback, "no processed ASIO audio block arrived within "
+                                                     + std::to_string(hooks_.progressTimeoutMs) + " ms");
+                return;
+            }
+            return;
+        }
+
+        if (const auto* playing = std::get_if<Playing>(&playback_))
+        {
+            const AudioSettings current = playing->current;
+            if (invalidated)
+            {
+                if (active_->stats != nullptr)
+                    active_->stats->muted.store(true, std::memory_order_release);
+                const bool alreadyReopened = fromInvalidation_;
+                if (! teardownActiveAttempt(false))
+                    return;
+                if (! alreadyReopened)
+                    startCandidate(current, std::nullopt, false, true);
+                else
+                    enterIdle("ASIO driver repeatedly invalidated playback; click Retry to reconnect");
+                return;
+            }
+
+            if (fatal || inactiveOrError)
+            {
+                if (fatal)
+                    result_.callbackFailed = true;
+                if (! teardownActiveAttempt(false))
+                    return;
+                enterIdle(fatal ? "ASIO audio callback encountered a fatal error"
+                                : "ASIO audio device stopped unexpectedly");
+                return;
+            }
+
+            if (processed > active_->lastProcessedBlocks)
+            {
+                active_->lastProcessedBlocks = processed;
+                active_->lastProgressAtMs = now;
+                return;
+            }
+
+            if (now >= active_->lastProgressAtMs && (now - active_->lastProgressAtMs) >= hooks_.progressTimeoutMs)
+            {
+                result_.timedOutWaitingForCallback = true;
+                if (! teardownActiveAttempt(false))
+                    return;
+                enterIdle("ASIO audio stalled (no processed block for " + std::to_string(hooks_.progressTimeoutMs)
+                          + " ms)");
+            }
+        }
     }
 
     void AsioSessionController::requestClose()
@@ -614,33 +1173,8 @@ namespace soundor::vst3host
         if (exitLatched_)
             return;
         exitLatched_ = true;
-        if (hooks_.quitLoop)
-            hooks_.quitLoop();
-    }
-
-    void AsioSessionController::onWatchdogTick()
-    {
-        if (exitLatched_)
-            return;
-        if (hooks_.stats != nullptr && hooks_.stats->fatalError.load(std::memory_order_acquire))
-        {
-            result_.callbackFailed = true;
-            result_.exitCode = 1;
-            if (result_.error.empty())
-                result_.error = "ASIO audio callback encountered a fatal error";
-            requestClose();
-            return;
-        }
-        if (hooks_.stats != nullptr && hooks_.stats->callbacks.load(std::memory_order_relaxed) == 0
-            && hooks_.elapsedMsSinceStart && hooks_.elapsedMsSinceStart() >= hooks_.firstCallbackTimeoutMs)
-        {
-            result_.timedOutWaitingForCallback = true;
-            result_.exitCode = 1;
-            if (result_.error.empty())
-                result_.error =
-                    "no ASIO audio callback arrived within " + std::to_string(hooks_.firstCallbackTimeoutMs) + " ms";
-            requestClose();
-        }
+        if (hooks_.onFatalShutdown)
+            hooks_.onFatalShutdown();
     }
 
     void AsioSessionController::shutdown()
@@ -648,42 +1182,27 @@ namespace soundor::vst3host
         if (shutdownDone_)
             return;
         shutdownDone_ = true;
-        alive_->store(false, std::memory_order_release);
+        exitLatched_ = true;
 
-        if (timerStarted_ && hooks_.cancelTimer)
-            hooks_.cancelTimer();
-        if (hooks_.invalidateQueuedWork)
-            hooks_.invalidateQueuedWork();
-        if (hooks_.gate != nullptr)
-            hooks_.gate->beginShutdown();
-
-        bool streamClean = true;
-        if (streamStartEntered_ && hooks_.stopStream && ! hooks_.stopStream())
-            streamClean = false;
-        if (streamOpenEntered_ && streamClean && hooks_.closeStream && ! hooks_.closeStream())
-            streamClean = false;
-
-        if (! streamClean)
-        {
-            result_.preservedCallbackResources = true;
-            if (result_.exitCode == 0)
-                result_.exitCode = 1;
-            if (result_.error.empty())
-                result_.error = "failed to stop or close ASIO stream; preserving callback-owned resources";
+        if (std::holds_alternative<Preserved>(playback_))
             return;
-        }
 
-        if (streamStartEntered_ && hooks_.gate != nullptr)
-            hooks_.gate->waitForCallbacksToFinish();
-        if (editorOpenEntered_ && hooks_.closeEditor)
+        if (hooks_.cancelTimer)
+            hooks_.cancelTimer();
+        if (hooks_.onFatalShutdown)
+            hooks_.onFatalShutdown();
+
+        if (! teardownActiveAttempt(false))
+            return;
+
+        if (hooks_.closeEditor)
             hooks_.closeEditor();
-        if (streamOpenEntered_ && hooks_.destroyCallbackState)
-            hooks_.destroyCallbackState();
-        if (pluginLoadEntered_ && hooks_.destroyPlugin)
+        if (hooks_.destroyPlugin)
             hooks_.destroyPlugin();
-        if (audioBackendEntered_ && hooks_.terminateAudioBackend)
+        if (hooks_.terminateAudioBackend)
             hooks_.terminateAudioBackend();
         if (hooks_.uninitOle)
             hooks_.uninitOle();
+        playback_ = Closed {};
     }
 } // namespace soundor::vst3host

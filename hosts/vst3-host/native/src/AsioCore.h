@@ -1,6 +1,6 @@
-// Pure, backend-independent ASIO CLI parsing, device selection, callback
-// rendering, and lifecycle coordination. Built and tested even when
-// SOUNDOR_VST3_HOST_ASIO is OFF.
+// Pure, backend-independent ASIO CLI parsing, device selection, settings
+// storage, callback rendering, restartable lifecycle controller, and dialog
+// draft logic. Built and tested even when SOUNDOR_VST3_HOST_ASIO is OFF.
 #pragma once
 
 #include <algorithm>
@@ -30,6 +30,8 @@ namespace soundor::vst3host
         int input = 2;
         int firstOutput = 1;
         int frames = 128;
+
+        bool operator==(const AudioSettings&) const = default;
     };
 
     struct Play
@@ -91,12 +93,11 @@ namespace soundor::vst3host
         size_t inputChannelIndex = 0;
     };
 
-    std::array<int, 2> outputSelectors(const AsioDeviceDescriptor& device, int firstOutput);
-
     SelectedAsioDevice selectAsioDevice(std::span<const AsioDeviceDescriptor> devices, std::string_view driverName,
                                         int oneBasedInput);
 
     std::vector<AsioDeviceDescriptor> listAsioDevices(std::span<const AsioDeviceDescriptor> devices);
+    std::array<int, 2> outputSelectors(const AsioDeviceDescriptor& device, int firstOutput);
 
     enum class ProcessStatus
     {
@@ -237,6 +238,7 @@ namespace soundor::vst3host
     struct AsioStats
     {
         std::atomic<uint64_t> callbacks { 0 };
+        std::atomic<uint64_t> processedBlocks { 0 };
         std::atomic<uint64_t> minFrames { std::numeric_limits<uint64_t>::max() };
         std::atomic<uint64_t> maxFrames { 0 };
         std::atomic<uint64_t> lastFrames { 0 };
@@ -246,6 +248,7 @@ namespace soundor::vst3host
         std::atomic<uint64_t> hostSkips { 0 };
         std::atomic<uint64_t> hostErrors { 0 };
         std::atomic<bool> fatalError { false };
+        std::atomic<bool> muted { false };
 
         void recordCallbackFrames(size_t actual, size_t requested) noexcept
         {
@@ -264,6 +267,59 @@ namespace soundor::vst3host
         }
     };
 
+    struct StreamReport
+    {
+        double rate = 0.0;
+        unsigned long driverFrames = 0;
+        std::optional<double> inputMs;
+        std::optional<double> outputMs;
+        uint32_t pluginSamples = 0;
+    };
+
+    /** Returns inputMs + outputMs only when both are present, finite, and
+        non-negative; returns nullopt otherwise (never sums missing as zero). */
+    std::optional<double> totalLatencyMs(const StreamReport& report) noexcept;
+
+    struct Idle
+    {
+        std::string error;
+    };
+
+    struct Starting
+    {
+        AudioSettings candidate;
+        std::optional<AudioSettings> rollback;
+    };
+
+    struct Playing
+    {
+        AudioSettings current;
+    };
+
+    struct Preserved
+    {
+        std::string error;
+    };
+
+    struct Closed
+    {
+    };
+
+    using Playback = std::variant<Idle, Starting, Playing, Preserved, Closed>;
+
+    struct AsioAttempt
+    {
+        uint64_t id = 0;
+        AsioCallbackGate* gate = nullptr;
+        AsioStats* stats = nullptr;
+        StreamReport report {};
+        unsigned long startGeneration = 0;
+        uint64_t startedAtMs = 0;
+        uint64_t lastProgressAtMs = 0;
+        uint64_t lastProcessedBlocks = 0;
+        bool startAttempted = false;
+    };
+
     struct AsioSessionResult
     {
         int exitCode = 0;
@@ -275,60 +331,131 @@ namespace soundor::vst3host
 
     struct AsioSessionHooks
     {
-        AsioCallbackGate* gate = nullptr;
-        AsioStats* stats = nullptr;
+        bool persistConfirmed = false;
+        uint64_t progressTimeoutMs = 5000;
 
-        std::function<bool(std::string& error)> initAudioBackend;
-        std::function<bool(std::string& error)> openStream;
-        std::function<bool(std::string& error)> loadPlugin;
-        std::function<bool(std::function<void()> onEditorClosed, std::string& error)> openEditor;
-        std::function<bool(std::string& error)> startStream;
+        // Refresh PortAudio (balance Pa_Terminate + fresh Pa_Initialize when
+        // closed) and return fresh ASIO device descriptors.
+        std::function<bool(std::vector<AsioDeviceDescriptor>& devices, std::string& error)> refreshDevices;
 
-        std::function<void(std::function<void()> onTick)> startTimer;
+        // Per-attempt stream lifecycle hooks (all UI thread).
+        std::function<bool(const AudioSettings& settings, const SelectedAsioDevice& selected,
+                           std::array<int, 2> outputSelectors, AsioAttempt& attempt, bool& preserved,
+                           std::string& error)>
+            openAttempt;
+        std::function<bool(const StreamReport& report, const AudioSettings& settings, AsioAttempt& attempt,
+                           std::string& error)>
+            preparePlugin;
+        std::function<bool(AsioAttempt& attempt, std::string& error)> startAttempt;
+
+        std::function<std::optional<bool>()> isStreamActive;
+        std::function<std::optional<bool>()> isStreamStopped;
+        std::function<bool()> stopAttempt;
+        std::function<bool()> abortAttempt;
+        std::function<bool(bool& preserved)> closeAttempt;
+        std::function<void()> beforeGateDrain;
+        std::function<void()> destroyAttemptState;
+
+        std::function<unsigned long()> generation;
+        std::function<bool()> isBackendPreserved;
+        std::function<bool(double& liveRate)> queryLiveRate;
+        std::function<bool(StreamReport& report)> refreshLiveReport;
+        std::function<bool(std::string& error)> openControlPanel;
+
+        std::function<bool(const AudioSettings& settings, std::string& error)> save;
+        std::function<uint64_t()> nowMs;
+
+        // UI & outer lifecycle hooks.
+        std::function<void()> onStateChanged;
+        std::function<void()> onSaveError;
+        std::function<void()> onFatalShutdown;
         std::function<void()> cancelTimer;
-        std::function<uint64_t()> elapsedMsSinceStart;
-        uint64_t firstCallbackTimeoutMs = 5000;
-
-        std::function<void()> runLoop;
-        std::function<void()> quitLoop;
-
-        std::function<void()> invalidateQueuedWork;
         std::function<void()> closeEditor;
-        std::function<bool()> stopStream;
-        std::function<bool()> closeStream;
-        std::function<void()> destroyCallbackState;
         std::function<void()> destroyPlugin;
         std::function<void()> terminateAudioBackend;
         std::function<void()> uninitOle;
     };
 
-    /** UI-owned ASIO session coordinator. Handles startup failures, editor
-        closure before EventLoop::run(), 5-second first-callback detection,
-        idempotent repeated shutdown, and callback-resource preservation on
-        stream stop/close failure. */
+    /** UI-owned restartable ASIO session controller. Retains outer editor and
+        plugin across stream restarts, confirms playback only after a processed
+        block, rolls back once on failed candidate switches, reconciles vendor
+        ASIO control panel changes, and enters terminal Preserved on uncertain
+        teardown. */
     class AsioSessionController
     {
     public:
         explicit AsioSessionController(AsioSessionHooks hooks);
 
-        AsioSessionResult run();
+        void apply(const AudioSettings& candidate);
+        void panel(std::string_view driver);
+        void tick();
         void requestClose();
         void shutdown();
+
+        [[nodiscard]] const Playback& playback() const noexcept { return playback_; }
+        [[nodiscard]] std::optional<StreamReport> report() const noexcept;
+        [[nodiscard]] std::span<const AsioDeviceDescriptor> devices() const noexcept { return devices_; }
+        [[nodiscard]] bool busy() const noexcept { return inTransition_ || inPanel_; }
+        [[nodiscard]] bool exitRequested() const noexcept { return exitLatched_; }
+        [[nodiscard]] const std::string& lastPanelError() const noexcept { return lastPanelError_; }
+        [[nodiscard]] const std::string& lastSaveError() const noexcept { return lastSaveError_; }
         [[nodiscard]] const AsioSessionResult& result() const noexcept { return result_; }
 
+        /** Seeds an initial error (e.g. invalid settings file confirmation)
+            while keeping playback Idle before the user confirms Apply/Retry. */
+        void setIdleError(std::string error);
+
+        /** Refreshes the cached ASIO device list while Idle (never while a stream is open). */
+        void refreshDeviceList();
+
+        /** Controls whether the next confirmed Apply persists settings to disk. */
+        void setPersistConfirmed(bool persist) noexcept { hooks_.persistConfirmed = persist; }
+
     private:
-        void onWatchdogTick();
+        bool teardownActiveAttempt(bool isAbortPath);
+        void startCandidate(const AudioSettings& candidate, std::optional<AudioSettings> rollback, bool saveOnConfirm,
+                            bool fromInvalidation);
+        void handleCandidateFailure(const std::optional<AudioSettings>& rollback, std::string error);
+        void enterIdle(std::string error);
+        void enterPreserved(std::string error);
+        void notifyStateChanged();
 
         AsioSessionHooks hooks_;
-        std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
-        bool audioBackendEntered_ = false;
-        bool streamOpenEntered_ = false;
-        bool pluginLoadEntered_ = false;
-        bool editorOpenEntered_ = false;
-        bool streamStartEntered_ = false;
-        bool timerStarted_ = false;
+        Playback playback_ { Idle {} };
+        std::vector<AsioDeviceDescriptor> devices_;
+        std::optional<AsioAttempt> active_;
+        uint64_t nextAttemptId_ = 1;
+        bool inTransition_ = false;
+        bool inPanel_ = false;
+        bool panelInvalidated_ = false;
+        bool panelFatal_ = false;
+        bool savePending_ = false;
+        bool fromInvalidation_ = false;
         bool exitLatched_ = false;
         bool shutdownDone_ = false;
+        std::string lastPanelError_;
+        std::string lastSaveError_;
         AsioSessionResult result_;
     };
+
+    /** Pure settings dialog model and transition helpers (tested with ASIO OFF). */
+    struct SettingsDialog
+    {
+        AudioSettings draft;
+        std::optional<StreamReport> live;
+    };
+
+    struct DialogActions
+    {
+        bool canApply = false;
+        bool canRetry = false;
+        bool canOpenPanel = false;
+        bool canCancel = true;
+    };
+
+    std::vector<int> availableOutputPairStarts(const AsioDeviceDescriptor& device);
+    const AsioDeviceDescriptor* findUniqueAsioDevice(std::span<const AsioDeviceDescriptor> devices,
+                                                     std::string_view driverName) noexcept;
+    bool isDraftValid(const AudioSettings& draft, std::span<const AsioDeviceDescriptor> devices) noexcept;
+    DialogActions dialogActions(const AsioSessionController& controller, const AudioSettings& draft) noexcept;
 } // namespace soundor::vst3host

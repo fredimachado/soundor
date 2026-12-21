@@ -857,748 +857,318 @@ namespace
         }
     }
 
-    void testLifetimeActiveCallbackThroughStop()
+    struct FakeAttemptState
     {
         AsioCallbackGate gate;
         AsioStats stats;
-        std::atomic<bool> callbackEntered { false };
-        std::atomic<bool> closeCalled { false };
-        std::atomic<bool> allowCallbackExit { false };
-        std::atomic<bool> uiDone { false };
-        std::atomic<bool> stateDestroyed { false };
-        std::atomic<bool> pluginDestroyed { false };
-        std::atomic<bool> destroyedWhileCallbackActive { false };
-        std::atomic<bool> callbackObservedDestroyed { false };
+    };
+
+    struct FakeAsioEnv
+    {
+        std::vector<AsioDeviceDescriptor> devices {
+            AsioDeviceDescriptor {
+                .index = 1, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6 },
+            AsioDeviceDescriptor {
+                .index = 2, .name = "Backup ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 2 },
+        };
+
         std::vector<std::string> order;
-        std::thread callbackThread;
+        std::vector<AudioSettings> savedSettings;
 
-        AsioSessionHooks hooks;
-        hooks.gate = &gate;
-        hooks.stats = &stats;
-        hooks.initAudioBackend = [&](std::string&) { return true; };
-        hooks.openStream = [&](std::string&) { return true; };
-        hooks.loadPlugin = [&](std::string&) { return true; };
-        hooks.openEditor = [&](const std::function<void()>& onClosed, std::string&)
-        {
-            // Close will be requested inside runLoop.
-            (void)onClosed;
-            return true;
-        };
-        hooks.startStream = [&](std::string&)
-        {
-            callbackThread = std::thread(
-                [&]
-                {
-                    const AsioCallbackGate::Scope scope(gate);
-                    stats.recordCallbackFrames(128, 128);
-                    callbackEntered.store(true, std::memory_order_seq_cst);
-                    callbackEntered.notify_all();
-                    allowCallbackExit.wait(false, std::memory_order_seq_cst);
-                    if (stateDestroyed.load(std::memory_order_seq_cst)
-                        || pluginDestroyed.load(std::memory_order_seq_cst))
-                    {
-                        callbackObservedDestroyed.store(true, std::memory_order_seq_cst);
-                    }
-                });
-            callbackEntered.wait(false, std::memory_order_seq_cst);
-            return true;
-        };
-        hooks.startTimer = [&](const std::function<void()>&) {};
-        hooks.cancelTimer = [&] { order.emplace_back("cancelTimer"); };
-        hooks.invalidateQueuedWork = [&] { order.emplace_back("invalidateQueuedWork"); };
-        hooks.elapsedMsSinceStart = [] { return uint64_t { 10 }; };
-        hooks.runLoop = [&] { order.emplace_back("runLoop"); };
-        hooks.quitLoop = [&] {};
-        hooks.closeEditor = [&] { order.emplace_back("closeEditor"); };
-        hooks.stopStream = [&]
-        {
-            order.emplace_back("stopStream");
-            return true;
-        };
-        hooks.closeStream = [&]
-        {
-            order.emplace_back("closeStream");
-            closeCalled.store(true, std::memory_order_release);
-            closeCalled.notify_all();
-            return true;
-        };
-        hooks.destroyCallbackState = [&]
-        {
-            order.emplace_back("destroyCallbackState");
-            if (gate.activeCount() > 0)
-                destroyedWhileCallbackActive.store(true, std::memory_order_seq_cst);
-            stateDestroyed.store(true, std::memory_order_seq_cst);
-        };
-        hooks.destroyPlugin = [&]
-        {
-            order.emplace_back("destroyPlugin");
-            if (gate.activeCount() > 0)
-                destroyedWhileCallbackActive.store(true, std::memory_order_seq_cst);
-            pluginDestroyed.store(true, std::memory_order_seq_cst);
-        };
-        hooks.terminateAudioBackend = [&] { order.emplace_back("terminateAudioBackend"); };
-        hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
-
-        AsioSessionController controller(std::move(hooks));
-        AsioSessionResult result;
-        std::thread uiThread(
-            [&]
-            {
-                result = controller.run();
-                uiDone.store(true, std::memory_order_seq_cst);
-            });
-
-        // Wait until closeStream() has returned on the UI thread, then yield so
-        // a faulty mutation that skips waitForCallbacksToFinish() would destroy
-        // state before the callback is allowed to exit.
-        closeCalled.wait(false, std::memory_order_acquire);
-        for (int i = 0; i < 64 && ! uiDone.load(std::memory_order_seq_cst); ++i)
-            std::this_thread::yield();
-
-        CHECK(! uiDone.load(std::memory_order_seq_cst));
-        CHECK(! stateDestroyed.load(std::memory_order_seq_cst));
-        CHECK(! pluginDestroyed.load(std::memory_order_seq_cst));
-
-        allowCallbackExit.store(true, std::memory_order_seq_cst);
-        allowCallbackExit.notify_all();
-
-        if (callbackThread.joinable())
-            callbackThread.join();
-        uiThread.join();
-
-        CHECK(result.exitCode == 0);
-        CHECK(! result.preservedCallbackResources);
-        CHECK(! destroyedWhileCallbackActive.load());
-        CHECK(! callbackObservedDestroyed.load());
-        const std::vector<std::string> expected {
-            "runLoop",
-            "cancelTimer",
-            "invalidateQueuedWork",
-            "stopStream",
-            "closeStream",
-            "closeEditor",
-            "destroyCallbackState",
-            "destroyPlugin",
-            "terminateAudioBackend",
-            "uninitOle",
-        };
-        CHECK(order == expected);
-    }
-
-    void testLifetimeStartupFailures()
-    {
-        for (int failStage = 0; failStage < 5; ++failStage)
-        {
-            AsioCallbackGate gate;
-            AsioStats stats;
-            bool audioAcquired = false;
-            bool streamAcquired = false;
-            bool pluginAcquired = false;
-            bool runLoopCalled = false;
-            bool startStreamCalled = false;
-            int closeStreamCalls = 0;
-            int destroyStateCalls = 0;
-            int destroyPluginCalls = 0;
-            int terminateAudioCalls = 0;
-            int uninitOleCalls = 0;
-
-            AsioSessionHooks hooks;
-            hooks.gate = &gate;
-            hooks.stats = &stats;
-            hooks.initAudioBackend = [&](std::string& err)
-            {
-                if (failStage == 0)
-                {
-                    err = "init failed";
-                    return false;
-                }
-                audioAcquired = true;
-                return true;
-            };
-            hooks.openStream = [&](std::string& err)
-            {
-                if (failStage == 1)
-                {
-                    err = "open failed";
-                    return false;
-                }
-                streamAcquired = true;
-                return true;
-            };
-            hooks.loadPlugin = [&](std::string& err)
-            {
-                if (failStage == 2)
-                {
-                    err = "load failed";
-                    return false;
-                }
-                pluginAcquired = true;
-                return true;
-            };
-            hooks.openEditor = [&](const std::function<void()>&, std::string& err)
-            {
-                if (failStage == 3)
-                {
-                    err = "editor failed";
-                    return false;
-                }
-                return true;
-            };
-            hooks.startStream = [&](std::string& err)
-            {
-                startStreamCalled = true;
-                if (failStage == 4)
-                {
-                    err = "start failed";
-                    return false;
-                }
-                return true;
-            };
-            hooks.startTimer = [](const std::function<void()>&) {};
-            hooks.cancelTimer = [] {};
-            hooks.runLoop = [&] { runLoopCalled = true; };
-            hooks.quitLoop = [] {};
-            hooks.closeEditor = [] {};
-            hooks.stopStream = [] { return true; };
-            hooks.closeStream = [&]
-            {
-                if (streamAcquired)
-                {
-                    ++closeStreamCalls;
-                    streamAcquired = false;
-                }
-                return true;
-            };
-            hooks.destroyCallbackState = [&]
-            {
-                if (streamAcquired || closeStreamCalls > 0)
-                    ++destroyStateCalls;
-            };
-            hooks.destroyPlugin = [&]
-            {
-                if (pluginAcquired)
-                {
-                    ++destroyPluginCalls;
-                    pluginAcquired = false;
-                }
-            };
-            hooks.terminateAudioBackend = [&]
-            {
-                if (audioAcquired)
-                {
-                    ++terminateAudioCalls;
-                    audioAcquired = false;
-                }
-            };
-            hooks.uninitOle = [&] { ++uninitOleCalls; };
-
-            AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-            CHECK(result.exitCode != 0);
-            CHECK(! result.error.empty());
-            CHECK(! runLoopCalled);
-            CHECK(startStreamCalled == (failStage == 4));
-            CHECK(closeStreamCalls == (failStage >= 2 ? 1 : 0));
-            CHECK(destroyPluginCalls == (failStage >= 3 ? 1 : 0));
-            CHECK(destroyStateCalls == (failStage >= 2 ? 1 : 0));
-            CHECK(terminateAudioCalls == (failStage >= 1 ? 1 : 0));
-            CHECK(uninitOleCalls == 1);
-        }
-    }
-
-    void testLifetimeEditorCloseBeforeLoop()
-    {
-        AsioCallbackGate gate;
-        AsioStats stats;
-        bool runLoopCalled = false;
-        bool startStreamCalled = false;
-        int quitCalls = 0;
-        int closeStreamCalls = 0;
-
-        AsioSessionHooks hooks;
-        hooks.gate = &gate;
-        hooks.stats = &stats;
-        hooks.initAudioBackend = [](std::string&) { return true; };
-        hooks.openStream = [](std::string&) { return true; };
-        hooks.loadPlugin = [](std::string&) { return true; };
-        hooks.openEditor = [&](const std::function<void()>& onClosed, std::string&)
-        {
-            // Simulate editor closed before EventLoop::run() starts.
-            onClosed();
-            return true;
-        };
-        hooks.startStream = [&](std::string&)
-        {
-            startStreamCalled = true;
-            return true;
-        };
-        hooks.runLoop = [&] { runLoopCalled = true; };
-        hooks.quitLoop = [&] { ++quitCalls; };
-        hooks.closeEditor = [] {};
-        hooks.stopStream = [] { return true; };
-        hooks.closeStream = [&]
-        {
-            ++closeStreamCalls;
-            return true;
-        };
-        hooks.destroyCallbackState = [] {};
-        hooks.destroyPlugin = [] {};
-        hooks.terminateAudioBackend = [] {};
-        hooks.uninitOle = [] {};
-
-        AsioSessionController controller(std::move(hooks));
-        const AsioSessionResult result = controller.run();
-        CHECK(result.exitCode == 0);
-        CHECK(! runLoopCalled);
-        CHECK(! startStreamCalled);
-        CHECK(quitCalls == 1);
-        CHECK(closeStreamCalls == 1);
-    }
-
-    void testLifetimeRepeatedClose()
-    {
-        AsioCallbackGate gate;
-        AsioStats stats;
-        std::function<void()> savedOnClosed;
-        int quitCalls = 0;
+        int refreshCalls = 0;
+        int openCalls = 0;
+        int startCalls = 0;
         int stopCalls = 0;
+        int abortCalls = 0;
         int closeCalls = 0;
         int destroyStateCalls = 0;
-        int destroyPluginCalls = 0;
-        int terminateCalls = 0;
-        int uninitOleCalls = 0;
+        int pluginLoadCalls = 0;
+        int pluginConfigureCalls = 0;
+        int editorOpenCalls = 0;
+        int panelCalls = 0;
+        int saveCalls = 0;
+        int saveErrorCalls = 0;
+        int fatalShutdownCalls = 0;
 
-        AsioSessionHooks hooks;
-        hooks.gate = &gate;
-        hooks.stats = &stats;
-        hooks.initAudioBackend = [](std::string&) { return true; };
-        hooks.openStream = [](std::string&) { return true; };
-        hooks.loadPlugin = [](std::string&) { return true; };
-        hooks.openEditor = [&](std::function<void()> onClosed, std::string&)
+        int lastOpenedIndex = -1;
+        std::array<int, 2> lastOutputSelectors { -1, -1 };
+        int pluginInstanceId = 0;
+        int pluginEditsVersion = 0;
+        double pluginRate = 0.0;
+        int pluginBlockSize = 0;
+
+        bool streamOpen = false;
+        bool streamStarted = false;
+        bool pluginLoaded = false;
+        bool editorOpen = false;
+        bool paInitialized = false;
+        bool oleAlive = true;
+
+        bool failRefresh = false;
+        bool failOpen = false;
+        bool openPreserved = false;
+        bool failPreparePlugin = false;
+        bool failStart = false;
+        bool failStop = false;
+        bool failAbort = false;
+        bool failClose = false;
+        bool closePreserved = false;
+        bool backendPreserved = false;
+        bool failPanel = false;
+        bool failSave = false;
+
+        std::optional<bool> isActiveResult = true;
+        std::optional<bool> isStoppedResult = false;
+        double openRate = 48000.0;
+        unsigned long openDriverFrames = 0; // 0 => use candidate.frames
+        std::optional<double> openInputMs = 2.5;
+        std::optional<double> openOutputMs = 3.5;
+        uint32_t pluginLatencySamples = 32;
+        double liveRate = 48000.0;
+        bool liveRateValid = true;
+        std::atomic<unsigned long> generation { 0 };
+        uint64_t nowMs = 1000;
+
+        std::unique_ptr<FakeAttemptState> state;
+
+        std::function<void(FakeAsioEnv&, const AudioSettings&, AsioAttempt&)> onOpen;
+        std::function<void(FakeAsioEnv&)> onPanel;
+        std::function<void(FakeAsioEnv&)> onBeforeGateDrain;
+        std::function<void(FakeAsioEnv&)> onStateChanged;
+
+        AsioSessionHooks makeHooks(bool persistConfirmed = false)
         {
-            savedOnClosed = std::move(onClosed);
-            return true;
-        };
-        hooks.startStream = [](std::string&) { return true; };
-        hooks.startTimer = [](const std::function<void()>&) {};
-        hooks.cancelTimer = [] {};
-        hooks.runLoop = [&]
-        {
-            savedOnClosed();
-            savedOnClosed();
-        };
-        hooks.quitLoop = [&] { ++quitCalls; };
-        hooks.closeEditor = [] {};
-        hooks.stopStream = [&]
-        {
-            ++stopCalls;
-            return true;
-        };
-        hooks.closeStream = [&]
-        {
-            ++closeCalls;
-            return true;
-        };
-        hooks.destroyCallbackState = [&] { ++destroyStateCalls; };
-        hooks.destroyPlugin = [&] { ++destroyPluginCalls; };
-        hooks.terminateAudioBackend = [&] { ++terminateCalls; };
-        hooks.uninitOle = [&] { ++uninitOleCalls; };
-
-        AsioSessionController controller(std::move(hooks));
-        const AsioSessionResult result = controller.run();
-        // Repeated manual shutdown and late editorClosed call must be no-ops.
-        controller.shutdown();
-        if (savedOnClosed)
-            savedOnClosed();
-
-        CHECK(result.exitCode == 0);
-        CHECK(quitCalls == 1);
-        CHECK(stopCalls == 1);
-        CHECK(closeCalls == 1);
-        CHECK(destroyStateCalls == 1);
-        CHECK(destroyPluginCalls == 1);
-        CHECK(terminateCalls == 1);
-        CHECK(uninitOleCalls == 1);
-    }
-
-    void testLifetimeCloseFailurePreservesResources()
-    {
-        AsioCallbackGate gate;
-        AsioStats stats;
-        std::atomic<bool> callbackEntered { false };
-        std::atomic<bool> allowCallbackExit { false };
-        std::atomic<bool> stateDestroyed { false };
-        std::atomic<bool> pluginDestroyed { false };
-        std::atomic<bool> audioTerminated { false };
-        std::atomic<bool> oleUninited { false };
-        bool timerCancelled = false;
-        bool queuedInvalidated = false;
-        std::thread callbackThread;
-
-        AsioSessionHooks hooks;
-        hooks.gate = &gate;
-        hooks.stats = &stats;
-        hooks.initAudioBackend = [](std::string&) { return true; };
-        hooks.openStream = [](std::string&) { return true; };
-        hooks.loadPlugin = [](std::string&) { return true; };
-        hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
-        hooks.startStream = [&](std::string&)
-        {
-            callbackThread = std::thread(
-                [&]
-                {
-                    const AsioCallbackGate::Scope scope(gate);
-                    callbackEntered.store(true, std::memory_order_seq_cst);
-                    callbackEntered.notify_all();
-                    allowCallbackExit.wait(false, std::memory_order_seq_cst);
-                    // Must still be alive after failed close returned!
-                    CHECK(! stateDestroyed.load(std::memory_order_seq_cst));
-                    CHECK(! pluginDestroyed.load(std::memory_order_seq_cst));
-                });
-            callbackEntered.wait(false, std::memory_order_seq_cst);
-            return true;
-        };
-        hooks.startTimer = [](const std::function<void()>&) {};
-        hooks.cancelTimer = [&] { timerCancelled = true; };
-        hooks.invalidateQueuedWork = [&] { queuedInvalidated = true; };
-        hooks.runLoop = [] {};
-        hooks.quitLoop = [] {};
-        hooks.closeEditor = [] {};
-        hooks.stopStream = [] { return true; };
-        hooks.closeStream = [] { return false; }; // Close fails while callback is active!
-        hooks.destroyCallbackState = [&] { stateDestroyed.store(true, std::memory_order_seq_cst); };
-        hooks.destroyPlugin = [&] { pluginDestroyed.store(true, std::memory_order_seq_cst); };
-        hooks.terminateAudioBackend = [&] { audioTerminated.store(true, std::memory_order_seq_cst); };
-        hooks.uninitOle = [&] { oleUninited.store(true, std::memory_order_seq_cst); };
-
-        AsioSessionController controller(std::move(hooks));
-        const AsioSessionResult result = controller.run();
-
-        // Must return without hanging AND preserve callback-owned resources.
-        CHECK(result.exitCode != 0);
-        CHECK(result.preservedCallbackResources);
-        CHECK(timerCancelled);
-        CHECK(queuedInvalidated);
-        CHECK(gate.shuttingDown());
-        CHECK(! stateDestroyed.load());
-        CHECK(! pluginDestroyed.load());
-        CHECK(! audioTerminated.load());
-        CHECK(! oleUninited.load());
-
-        allowCallbackExit.store(true, std::memory_order_seq_cst);
-        allowCallbackExit.notify_all();
-        if (callbackThread.joinable())
-            callbackThread.join();
-    }
-
-    void testLifetimeWatchdogTimeoutAndFatalCallback()
-    {
-        // 1. Missing first callback after 5000ms exits with timeout error.
-        {
-            AsioCallbackGate gate;
-            AsioStats stats;
-            std::function<void()> tick;
-            uint64_t nowMs = 0;
-            int quitCalls = 0;
-
             AsioSessionHooks hooks;
-            hooks.gate = &gate;
-            hooks.stats = &stats;
-            hooks.initAudioBackend = [](std::string&) { return true; };
-            hooks.openStream = [](std::string&) { return true; };
-            hooks.loadPlugin = [](std::string&) { return true; };
-            hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
-            hooks.startStream = [](std::string&) { return true; };
-            hooks.startTimer = [&](std::function<void()> onTick) { tick = std::move(onTick); };
-            hooks.cancelTimer = [] {};
-            hooks.elapsedMsSinceStart = [&] { return nowMs; };
-            hooks.firstCallbackTimeoutMs = 5000;
-            hooks.runLoop = [&]
+            hooks.persistConfirmed = persistConfirmed;
+            hooks.progressTimeoutMs = 5000;
+
+            hooks.refreshDevices = [this](std::vector<AsioDeviceDescriptor>& out, std::string& error)
             {
-                nowMs = 4999;
-                tick();
-                CHECK(quitCalls == 0);
-                nowMs = 5000;
-                tick();
-                CHECK(quitCalls == 1);
-            };
-            hooks.quitLoop = [&] { ++quitCalls; };
-            hooks.closeEditor = [] {};
-            hooks.stopStream = [] { return true; };
-            hooks.closeStream = [] { return true; };
-            hooks.destroyCallbackState = [] {};
-            hooks.destroyPlugin = [] {};
-            hooks.terminateAudioBackend = [] {};
-            hooks.uninitOle = [] {};
-
-            AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-            CHECK(result.exitCode != 0);
-            CHECK(result.timedOutWaitingForCallback);
-            CHECK(! result.callbackFailed);
-        }
-
-        // 2. Callback arrived before 5000ms, then fatalError triggers exit.
-        {
-            AsioCallbackGate gate;
-            AsioStats stats;
-            std::function<void()> tick;
-            uint64_t nowMs = 0;
-            int quitCalls = 0;
-
-            AsioSessionHooks hooks;
-            hooks.gate = &gate;
-            hooks.stats = &stats;
-            hooks.initAudioBackend = [](std::string&) { return true; };
-            hooks.openStream = [](std::string&) { return true; };
-            hooks.loadPlugin = [](std::string&) { return true; };
-            hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
-            hooks.startStream = [](std::string&) { return true; };
-            hooks.startTimer = [&](std::function<void()> onTick) { tick = std::move(onTick); };
-            hooks.cancelTimer = [] {};
-            hooks.elapsedMsSinceStart = [&] { return nowMs; };
-            hooks.firstCallbackTimeoutMs = 5000;
-            hooks.runLoop = [&]
-            {
-                stats.recordCallbackFrames(128, 128);
-                nowMs = 6000;
-                tick();
-                CHECK(quitCalls == 0);
-                stats.fatalError.store(true, std::memory_order_release);
-                tick();
-                CHECK(quitCalls == 1);
-            };
-            hooks.quitLoop = [&] { ++quitCalls; };
-            hooks.closeEditor = [] {};
-            hooks.stopStream = [] { return true; };
-            hooks.closeStream = [] { return true; };
-            hooks.destroyCallbackState = [] {};
-            hooks.destroyPlugin = [] {};
-            hooks.terminateAudioBackend = [] {};
-            hooks.uninitOle = [] {};
-
-            AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-            CHECK(result.exitCode != 0);
-            CHECK(! result.timedOutWaitingForCallback);
-            CHECK(result.callbackFailed);
-        }
-    }
-
-    void testLifetimeStopTimeoutPreservesResources()
-    {
-        AsioCallbackGate gate;
-        AsioStats stats;
-        std::atomic<bool> callbackEntered { false };
-        std::atomic<bool> allowCallbackExit { false };
-        std::atomic<bool> stateDestroyed { false };
-        std::atomic<bool> pluginDestroyed { false };
-        int stopCalls = 0;
-        int closeCalls = 0;
-        int terminateCalls = 0;
-        int uninitOleCalls = 0;
-        std::thread callbackThread;
-
-        AsioSessionHooks hooks;
-        hooks.gate = &gate;
-        hooks.stats = &stats;
-        hooks.initAudioBackend = [](std::string&) { return true; };
-        hooks.openStream = [](std::string&) { return true; };
-        hooks.loadPlugin = [](std::string&) { return true; };
-        hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
-        hooks.startStream = [&](std::string&)
-        {
-            callbackThread = std::thread(
-                [&]
-                {
-                    const AsioCallbackGate::Scope scope(gate);
-                    callbackEntered.store(true, std::memory_order_seq_cst);
-                    callbackEntered.notify_all();
-                    allowCallbackExit.wait(false, std::memory_order_seq_cst);
-                    CHECK(! stateDestroyed.load(std::memory_order_seq_cst));
-                    CHECK(! pluginDestroyed.load(std::memory_order_seq_cst));
-                });
-            callbackEntered.wait(false, std::memory_order_seq_cst);
-            return true;
-        };
-        hooks.startTimer = [](const std::function<void()>&) {};
-        hooks.cancelTimer = [] {};
-        hooks.invalidateQueuedWork = [] {};
-        hooks.runLoop = [] {};
-        hooks.quitLoop = [] {};
-        hooks.closeEditor = [] {};
-        hooks.stopStream = [&]
-        {
-            ++stopCalls;
-            // Simulates Pa_StopStream returning paTimedOut while callback is still in-flight.
-            return false;
-        };
-        hooks.closeStream = [&]
-        {
-            ++closeCalls;
-            return true;
-        };
-        hooks.destroyCallbackState = [&] { stateDestroyed.store(true, std::memory_order_seq_cst); };
-        hooks.destroyPlugin = [&] { pluginDestroyed.store(true, std::memory_order_seq_cst); };
-        hooks.terminateAudioBackend = [&] { ++terminateCalls; };
-        hooks.uninitOle = [&] { ++uninitOleCalls; };
-
-        AsioSessionController controller(std::move(hooks));
-        const AsioSessionResult result = controller.run();
-
-        CHECK(result.exitCode != 0);
-        CHECK(result.preservedCallbackResources);
-        CHECK(stopCalls == 1);
-        CHECK(closeCalls == 0);
-        CHECK(! stateDestroyed.load());
-        CHECK(! pluginDestroyed.load());
-        CHECK(terminateCalls == 0);
-        CHECK(uninitOleCalls == 0);
-
-        allowCallbackExit.store(true, std::memory_order_seq_cst);
-        allowCallbackExit.notify_all();
-        if (callbackThread.joinable())
-            callbackThread.join();
-    }
-
-    void testLifetimePartialStartupCleanup()
-    {
-        // Case A: initAudioBackend acquires PortAudio then fails on driver selection/rate query.
-        {
-            bool paInitialized = false;
-            std::vector<std::string> order;
-            AsioSessionHooks hooks;
-            hooks.initAudioBackend = [&](std::string& err)
-            {
-                paInitialized = true;
-                err = "selection failed after Pa_Initialize";
-                return false;
-            };
-            hooks.terminateAudioBackend = [&]
-            {
+                ++refreshCalls;
+                CHECK(! streamOpen);
                 if (paInitialized)
                 {
-                    order.emplace_back("terminateAudioBackend");
+                    order.emplace_back("paTerminateForRefresh");
                     paInitialized = false;
                 }
-            };
-            hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
-
-            AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-            CHECK(result.exitCode != 0);
-            CHECK(! paInitialized);
-            const std::vector<std::string> expected { "terminateAudioBackend", "uninitOle" };
-            CHECK(order == expected);
-        }
-
-        // Case B: openStream opens PortAudio stream then fails on reported rate verification.
-        {
-            bool paInitialized = false;
-            bool streamOpen = false;
-            bool stateAlive = true;
-            std::vector<std::string> order;
-            AsioSessionHooks hooks;
-            hooks.initAudioBackend = [&](std::string&)
-            {
+                order.emplace_back("refreshDevices");
+                if (failRefresh)
+                {
+                    error = "refresh failed";
+                    return false;
+                }
                 paInitialized = true;
+                out = devices;
                 return true;
             };
-            hooks.openStream = [&](std::string& err)
-            {
-                streamOpen = true;
-                err = "reported stream rate mismatch";
-                return false;
-            };
-            hooks.closeStream = [&]
-            {
-                if (streamOpen)
-                {
-                    order.emplace_back("closeStream");
-                    streamOpen = false;
-                }
-                return true;
-            };
-            hooks.destroyCallbackState = [&]
-            {
-                if (stateAlive)
-                {
-                    order.emplace_back("destroyCallbackState");
-                    stateAlive = false;
-                }
-            };
-            hooks.terminateAudioBackend = [&]
-            {
-                if (paInitialized)
-                {
-                    order.emplace_back("terminateAudioBackend");
-                    paInitialized = false;
-                }
-            };
-            hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
 
-            AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-            CHECK(result.exitCode != 0);
-            CHECK(! streamOpen);
-            CHECK(! stateAlive);
-            CHECK(! paInitialized);
-            const std::vector<std::string> expected { "closeStream", "destroyCallbackState", "terminateAudioBackend",
-                                                      "uninitOle" };
-            CHECK(order == expected);
-        }
-
-        // Case C: loadPlugin loads VST3 plugin then fails on mono-to-stereo layout check.
-        // Plugin MUST be destroyed before uninitOle.
-        {
-            bool paInitialized = false;
-            bool streamOpen = false;
-            bool stateAlive = true;
-            bool pluginAlive = false;
-            std::vector<std::string> order;
-            AsioSessionHooks hooks;
-            hooks.initAudioBackend = [&](std::string&)
+            hooks.openAttempt = [this](const AudioSettings& settings, const SelectedAsioDevice& selected,
+                                       std::array<int, 2> selectors, AsioAttempt& attempt, bool& preserved,
+                                       std::string& error)
             {
-                paInitialized = true;
-                return true;
-            };
-            hooks.openStream = [&](std::string&)
-            {
+                ++openCalls;
+                CHECK(! streamOpen);
+                order.emplace_back("openAttempt");
+                lastOpenedIndex = selected.index;
+                lastOutputSelectors = selectors;
+                if (failOpen)
+                {
+                    preserved = openPreserved;
+                    error = openPreserved ? "open disposal failed" : "open failed";
+                    return false;
+                }
+                state = std::make_unique<FakeAttemptState>();
                 streamOpen = true;
+                attempt.gate = &state->gate;
+                attempt.stats = &state->stats;
+                attempt.report = StreamReport {
+                    .rate = openRate,
+                    .driverFrames =
+                        openDriverFrames != 0 ? openDriverFrames : static_cast<unsigned long>(settings.frames),
+                    .inputMs = openInputMs,
+                    .outputMs = openOutputMs,
+                    .pluginSamples = pluginLatencySamples,
+                };
+                if (onOpen)
+                    onOpen(*this, settings, attempt);
                 return true;
             };
-            hooks.loadPlugin = [&](std::string& err)
+
+            hooks.preparePlugin = [this](const StreamReport& report, const AudioSettings& settings,
+                                         AsioAttempt& attempt, std::string& error)
             {
-                pluginAlive = true;
-                err = "unsupported channel layout";
-                return false;
-            };
-            hooks.closeStream = [&]
-            {
-                if (streamOpen)
+                order.emplace_back("preparePlugin");
+                if (failPreparePlugin)
                 {
-                    order.emplace_back("closeStream");
-                    streamOpen = false;
+                    error = "plugin configure failed";
+                    return false;
+                }
+                const int targetBlock = std::max<int>(settings.frames, static_cast<int>(report.driverFrames));
+                if (! pluginLoaded)
+                {
+                    pluginLoaded = true;
+                    ++pluginLoadCalls;
+                    pluginInstanceId = 101;
+                    pluginRate = report.rate;
+                    pluginBlockSize = targetBlock;
+                    editorOpen = true;
+                    ++editorOpenCalls;
+                }
+                else if (std::fabs(pluginRate - report.rate) > 1e-3 || pluginBlockSize != targetBlock)
+                {
+                    ++pluginConfigureCalls;
+                    pluginRate = report.rate;
+                    pluginBlockSize = targetBlock;
+                }
+                attempt.report.pluginSamples = pluginLatencySamples;
+                return true;
+            };
+
+            hooks.startAttempt = [this](AsioAttempt&, std::string& error)
+            {
+                ++startCalls;
+                order.emplace_back("startAttempt");
+                if (failStart)
+                {
+                    error = "start failed";
+                    return false;
+                }
+                streamStarted = true;
+                return true;
+            };
+
+            hooks.isStreamActive = [this]() -> std::optional<bool> { return isActiveResult; };
+            hooks.isStreamStopped = [this]() -> std::optional<bool> { return isStoppedResult; };
+
+            hooks.stopAttempt = [this]
+            {
+                ++stopCalls;
+                order.emplace_back("stopAttempt");
+                if (failStop)
+                    return false;
+                streamStarted = false;
+                return true;
+            };
+
+            hooks.abortAttempt = [this]
+            {
+                ++abortCalls;
+                order.emplace_back("abortAttempt");
+                if (failAbort)
+                    return false;
+                streamStarted = false;
+                return true;
+            };
+
+            hooks.closeAttempt = [this](bool& preserved)
+            {
+                ++closeCalls;
+                order.emplace_back("closeAttempt");
+                if (failClose || closePreserved)
+                {
+                    preserved = closePreserved;
+                    return false;
+                }
+                streamOpen = false;
+                streamStarted = false;
+                return true;
+            };
+
+            hooks.beforeGateDrain = [this]
+            {
+                order.emplace_back("beforeGateDrain");
+                if (onBeforeGateDrain)
+                    onBeforeGateDrain(*this);
+            };
+
+            hooks.destroyAttemptState = [this]
+            {
+                ++destroyStateCalls;
+                order.emplace_back("destroyAttemptState");
+                if (state)
+                    CHECK(state->gate.activeCount() == 0);
+                state.reset();
+            };
+
+            hooks.generation = [this] { return generation.load(std::memory_order_acquire); };
+            hooks.isBackendPreserved = [this] { return backendPreserved; };
+
+            hooks.queryLiveRate = [this](double& outRate)
+            {
+                if (! liveRateValid)
+                    return false;
+                outRate = liveRate;
+                return true;
+            };
+
+            hooks.refreshLiveReport = [this](StreamReport& report)
+            {
+                report.rate = liveRate;
+                report.driverFrames = openDriverFrames != 0 ? openDriverFrames : report.driverFrames;
+                report.inputMs = openInputMs;
+                report.outputMs = openOutputMs;
+                report.pluginSamples = pluginLatencySamples;
+                return true;
+            };
+
+            hooks.openControlPanel = [this](std::string& error)
+            {
+                ++panelCalls;
+                CHECK(streamOpen && streamStarted);
+                order.emplace_back("openControlPanel");
+                if (onPanel)
+                    onPanel(*this);
+                if (failPanel)
+                {
+                    error = "panel open failed";
+                    return false;
                 }
                 return true;
             };
-            hooks.destroyCallbackState = [&]
+
+            hooks.save = [this](const AudioSettings& settings, std::string& error)
             {
-                if (stateAlive)
+                ++saveCalls;
+                order.emplace_back("save");
+                if (failSave)
                 {
-                    order.emplace_back("destroyCallbackState");
-                    stateAlive = false;
+                    error = "disk write denied";
+                    return false;
+                }
+                savedSettings.push_back(settings);
+                return true;
+            };
+
+            hooks.nowMs = [this] { return nowMs; };
+            hooks.onStateChanged = [this]
+            {
+                if (onStateChanged)
+                    onStateChanged(*this);
+            };
+            hooks.onSaveError = [this] { ++saveErrorCalls; };
+            hooks.onFatalShutdown = [this]
+            {
+                ++fatalShutdownCalls;
+                order.emplace_back("onFatalShutdown");
+            };
+            hooks.cancelTimer = [this] { order.emplace_back("cancelTimer"); };
+            hooks.closeEditor = [this]
+            {
+                if (editorOpen)
+                {
+                    order.emplace_back("closeEditor");
+                    editorOpen = false;
                 }
             };
-            hooks.destroyPlugin = [&]
+            hooks.destroyPlugin = [this]
             {
-                if (pluginAlive)
+                if (pluginLoaded)
                 {
                     order.emplace_back("destroyPlugin");
-                    pluginAlive = false;
+                    pluginLoaded = false;
                 }
             };
-            hooks.terminateAudioBackend = [&]
+            hooks.terminateAudioBackend = [this]
             {
                 if (paInitialized)
                 {
@@ -1606,17 +1176,773 @@ namespace
                     paInitialized = false;
                 }
             };
-            hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
+            hooks.uninitOle = [this]
+            {
+                if (oleAlive)
+                {
+                    order.emplace_back("uninitOle");
+                    oleAlive = false;
+                }
+            };
+
+            return hooks;
+        }
+    };
+
+    void testRestart()
+    {
+        const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+
+        // 1. Active callback held through stop uses deterministic drain-entry notification (no yield/sleep guessing).
+        {
+            FakeAsioEnv env;
+            std::atomic<bool> callbackEntered { false };
+            std::atomic<bool> drainEntered { false };
+            std::atomic<bool> stateDestroyed { false };
+            std::atomic<bool> callbackSawDestroyed { false };
+
+            env.onBeforeGateDrain = [&](FakeAsioEnv&)
+            {
+                CHECK(! stateDestroyed.load(std::memory_order_acquire));
+                drainEntered.store(true, std::memory_order_release);
+                drainEntered.notify_all();
+            };
+
+            AsioSessionHooks hooks = env.makeHooks(false);
+            const auto origDestroy = hooks.destroyAttemptState;
+            hooks.destroyAttemptState = [&]
+            {
+                stateDestroyed.store(true, std::memory_order_release);
+                origDestroy();
+            };
 
             AsioSessionController controller(std::move(hooks));
-            const AsioSessionResult result = controller.run();
-            CHECK(result.exitCode != 0);
-            CHECK(! pluginAlive);
-            CHECK(! streamOpen);
-            CHECK(! paInitialized);
-            const std::vector<std::string> expected { "closeStream", "destroyCallbackState", "destroyPlugin",
-                                                      "terminateAudioBackend", "uninitOle" };
-            CHECK(order == expected);
+            controller.apply(initial);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            CHECK(env.state != nullptr);
+
+            std::thread callbackThread(
+                [&]
+                {
+                    const AsioCallbackGate::Scope scope(env.state->gate);
+                    env.state->stats.recordCallbackFrames(128, 128);
+                    env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+                    callbackEntered.store(true, std::memory_order_release);
+                    callbackEntered.notify_all();
+                    drainEntered.wait(false, std::memory_order_acquire);
+                    if (stateDestroyed.load(std::memory_order_acquire))
+                        callbackSawDestroyed.store(true, std::memory_order_release);
+                });
+
+            callbackEntered.wait(false, std::memory_order_acquire);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            controller.shutdown();
+            callbackThread.join();
+
+            CHECK(! callbackSawDestroyed.load(std::memory_order_acquire));
+            CHECK(stateDestroyed.load(std::memory_order_acquire));
+            CHECK(std::holds_alternative<Closed>(controller.playback()));
+            CHECK(! env.pluginLoaded);
+            CHECK(! env.editorOpen);
+            CHECK(! env.paInitialized);
+            CHECK(! env.oleAlive);
+        }
+
+        // 2. Same plugin & queued edits retained across frame/output switches; stale device indices refreshed;
+        //    differing driverFrames reported separately from requested frames.
+        {
+            FakeAsioEnv env;
+            env.openDriverFrames = 256;
+            AsioSessionController controller(env.makeHooks(false));
+
+            controller.apply(initial);
+            CHECK(env.lastOpenedIndex == 1);
+            CHECK((env.lastOutputSelectors == std::array<int, 2> { 0, 1 }));
+            const auto firstReport = controller.report();
+            CHECK(firstReport.has_value());
+            if (firstReport.has_value())
+            {
+                CHECK(firstReport->driverFrames == 256);
+                CHECK(firstReport->rate == 48000.0);
+                CHECK(firstReport->pluginSamples == 32);
+            }
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            // Simulate user edits inside the loaded plugin.
+            const int originalPluginId = env.pluginInstanceId;
+            env.pluginEditsVersion = 7;
+
+            // Change device index on refresh (stale index check) and switch to 64 frames, outputs 3-4.
+            env.devices[0].index = 9;
+            env.openDriverFrames = 64;
+            const AudioSettings updated { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+            controller.apply(updated);
+            CHECK(env.lastOpenedIndex == 9);
+            CHECK((env.lastOutputSelectors == std::array<int, 2> { 2, 3 }));
+            CHECK(env.pluginLoadCalls == 1);
+            CHECK(env.editorOpenCalls == 1);
+            CHECK(env.pluginConfigureCalls == 1);
+            CHECK(env.pluginInstanceId == originalPluginId);
+            CHECK(env.pluginEditsVersion == 7);
+
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            // Switch output pair only (same rate and frames) -> plugin must NOT reconfigure.
+            const AudioSettings pairOnly { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 5, .frames = 64 };
+            controller.apply(pairOnly);
+            CHECK((env.lastOutputSelectors == std::array<int, 2> { 4, 5 }));
+            CHECK(env.pluginConfigureCalls == 1);
+            CHECK(env.pluginEditsVersion == 7);
+
+            controller.shutdown();
+            // Repeated shutdown is a no-op.
+            const size_t orderSize = env.order.size();
+            controller.shutdown();
+            CHECK(env.order.size() == orderSize);
+        }
+
+        // 3. Live ASIO Control Panel: nested actions rejected, 6s modal ticks do not stall, unchanged rate stays
+        //    Playing without reopen, and progress observation resets on return.
+        {
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            bool nestedWasBusy = false;
+            env.onPanel = [&](FakeAsioEnv& e)
+            {
+                nestedWasBusy = controllerPtr->busy();
+                // Nested apply and panel must be ignored.
+                controllerPtr->apply(
+                    AudioSettings { .driver = "Backup ASIO", .input = 1, .firstOutput = 1, .frames = 64 });
+                controllerPtr->panel("AXE IO ASIO");
+                // Nested 6-second ticks during modal panel must NOT trigger stall teardown.
+                e.nowMs += 6000;
+                controllerPtr->tick();
+            };
+
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            const int opensBefore = env.openCalls;
+            controller.panel("AXE IO ASIO");
+            CHECK(nestedWasBusy);
+            CHECK(! controller.busy());
+            CHECK(env.panelCalls == 1);
+            CHECK(env.openCalls == opensBefore);
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            // Progress timer was reset on panel return, so a tick 100 ms later must NOT stall.
+            env.nowMs += 100;
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            controller.shutdown();
+        }
+
+        // 4. Nested close during modal panel latches exit and prevents reopen on panel return.
+        {
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            env.onPanel = [&](FakeAsioEnv& e)
+            {
+                e.generation.fetch_add(1, std::memory_order_release);
+                controllerPtr->tick();
+                controllerPtr->requestClose();
+            };
+
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            const int opensBefore = env.openCalls;
+            controller.panel("AXE IO ASIO");
+            CHECK(controller.exitRequested());
+            CHECK(env.openCalls == opensBefore);
+            controller.shutdown();
+            CHECK(std::holds_alternative<Closed>(controller.playback()));
+        }
+
+        // 5. Panel rate change reopens once at fresh rate; delayed reset reopens once; repeated invalidation
+        //    enters Idle recovery.
+        {
+            FakeAsioEnv env;
+            env.onPanel = [](FakeAsioEnv& e)
+            {
+                e.liveRate = 96000.0;
+                e.openRate = 96000.0;
+            };
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            controller.panel("AXE IO ASIO");
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            CHECK(env.openCalls == 2);
+            CHECK(controller.report().has_value());
+            if (controller.report().has_value())
+                CHECK(controller.report()->rate == 96000.0);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            // First delayed reset after panel -> muted & reopens once.
+            env.generation.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            CHECK(env.openCalls == 3);
+            if (env.state)
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            // Repeated invalidation without user action -> enters Idle recovery (no infinite reopen loop).
+            env.generation.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            CHECK(env.openCalls == 3);
+            controller.shutdown();
+        }
+
+        // 6. Stale tick / replaced Starting attempt cannot confirm the new attempt.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(initial);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            // Replace before confirmation.
+            controller.apply(AudioSettings { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 64 });
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            controller.tick();
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            controller.shutdown();
+        }
+
+        // 7. Early shutdown before any apply cleans up outer resources once.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.shutdown();
+            CHECK(std::holds_alternative<Closed>(controller.playback()));
+            CHECK(! env.oleAlive);
+            CHECK(env.openCalls == 0);
+        }
+    }
+
+    void testRecovery()
+    {
+        const AudioSettings good { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        const AudioSettings candidate { .driver = "Backup ASIO", .input = 1, .firstOutput = 1, .frames = 64 };
+
+        // 1. Invalid draft while Playing is rejected from cache without disrupting active audio.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            controller.apply(AudioSettings { .driver = "Backup ASIO", .input = 1, .firstOutput = 3, .frames = 64 });
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            CHECK(env.stopCalls == 0);
+            CHECK(env.openCalls == 1);
+            CHECK(! controller.lastPanelError().empty());
+            controller.shutdown();
+        }
+
+        // 2. Failed open / configure / pre-start clock mismatch / failed start each roll back ONCE to good.
+        {
+            // 2a: failOpen -> rollback once.
+            FakeAsioEnv env;
+            bool clearedOnce = false;
+            AsioSessionHooks hooks = env.makeHooks(false);
+            const auto baseOpen = hooks.openAttempt;
+            hooks.openAttempt = [&](const AudioSettings& s, const SelectedAsioDevice& d, std::array<int, 2> sel,
+                                    AsioAttempt& a, bool& preserved, std::string& err)
+            {
+                const bool ok = baseOpen(s, d, sel, a, preserved, err);
+                if (! ok && ! clearedOnce)
+                {
+                    clearedOnce = true;
+                    env.failOpen = false;
+                }
+                return ok;
+            };
+            AsioSessionController c2(std::move(hooks));
+            c2.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            c2.tick();
+            env.failOpen = true;
+            c2.apply(candidate);
+            CHECK(std::holds_alternative<Starting>(c2.playback()));
+            if (const auto* st = std::get_if<Starting>(&c2.playback()))
+                CHECK(st->candidate == good);
+            c2.shutdown();
+        }
+
+        // 2b: pre-start clock mismatch (generation bumped between open and start) rejects candidate & rolls back.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            env.onOpen = [](FakeAsioEnv& e, const AudioSettings& s, AsioAttempt&)
+            {
+                if (s.driver == "Backup ASIO")
+                    e.generation.fetch_add(1, std::memory_order_release);
+            };
+            controller.apply(candidate);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == good);
+            CHECK(env.startCalls == 2); // initial good + rollback good; Backup ASIO never started.
+            controller.shutdown();
+        }
+
+        // 2c: failed start with unstopped stream uses abortAttempt (not stopAttempt), closes cleanly, rolls back once.
+        {
+            FakeAsioEnv env;
+            AsioSessionHooks hooks = env.makeHooks(false);
+            const auto baseStart = hooks.startAttempt;
+            hooks.startAttempt = [&](AsioAttempt& a, std::string& err)
+            {
+                const bool ok = baseStart(a, err);
+                if (! ok)
+                    env.failStart = false;
+                return ok;
+            };
+            AsioSessionController controller(std::move(hooks));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            env.failStart = true;
+            env.isStoppedResult = false;
+            controller.apply(candidate);
+            CHECK(env.abortCalls == 1);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == good);
+            controller.shutdown();
+        }
+
+        // 2d: rollback failure enters Idle and NEVER tries rollback twice.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            const int opensBefore = env.openCalls;
+            env.failOpen = true;
+            controller.apply(candidate);
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            // Exactly 2 opens: candidate + single rollback attempt (never 3).
+            CHECK(env.openCalls == opensBefore + 2);
+            controller.shutdown();
+        }
+
+        // 3. Unknown stop state after failed start enters terminal Preserved (no close/free).
+        {
+            FakeAsioEnv env;
+            env.failStart = true;
+            env.isStoppedResult = std::nullopt;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            CHECK(std::holds_alternative<Preserved>(controller.playback()));
+            CHECK(controller.result().preservedCallbackResources);
+            CHECK(env.closeCalls == 0);
+            CHECK(env.destroyStateCalls == 0);
+            controller.shutdown();
+            CHECK(env.destroyStateCalls == 0);
+            CHECK(env.paInitialized);
+        }
+
+        // 4. Failed-open disposal failure enters terminal Preserved immediately without rollback.
+        {
+            FakeAsioEnv env;
+            env.failOpen = true;
+            env.openPreserved = true;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            CHECK(std::holds_alternative<Preserved>(controller.playback()));
+            CHECK(env.openCalls == 1);
+            controller.shutdown();
+            CHECK(env.paInitialized);
+        }
+
+        // 5. Failed-close disposal failure enters terminal Preserved without destroying callback state.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            env.closePreserved = true;
+            controller.apply(candidate);
+            CHECK(std::holds_alternative<Preserved>(controller.playback()));
+            CHECK(env.destroyStateCalls == 0);
+            controller.shutdown();
+            CHECK(env.destroyStateCalls == 0);
+            CHECK(env.paInitialized);
+        }
+
+        // 6. Mere callbacks with contention (processedBlocks == 0) do NOT count as progress; stalled candidate times
+        //    out and rolls back to previous working settings.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            controller.apply(candidate);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            for (int i = 0; i < 20; ++i)
+            {
+                env.state->stats.recordCallbackFrames(64, 64);
+                env.state->stats.hostSkips.fetch_add(1, std::memory_order_relaxed);
+            }
+            env.nowMs += 4900;
+            controller.tick();
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+
+            env.nowMs += 100;
+            controller.tick();
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            if (const auto* st = std::get_if<Starting>(&controller.playback()))
+                CHECK(st->candidate == good);
+            controller.shutdown();
+        }
+
+        // 7. Playing stall, fatal callback error, and inactive stream each enter Idle without substituting drivers.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            env.nowMs += 5000;
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+
+            // Retry recovers, then fatal callback enters Idle.
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            env.state->stats.fatalError.store(true, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+
+            // Retry recovers, then stream inactive enters Idle.
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            env.isActiveResult = false;
+            controller.tick();
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            controller.shutdown();
+        }
+
+        // 8. Retry refreshes previously cached empty device list when the driver returns.
+        {
+            FakeAsioEnv env;
+            env.devices.clear();
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            CHECK(std::holds_alternative<Idle>(controller.playback()));
+            CHECK(controller.devices().empty());
+
+            // Hardware reconnects; Retry must re-enumerate instead of reusing cached empty list.
+            env.devices.push_back(AsioDeviceDescriptor {
+                .index = 4, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6 });
+            controller.apply(good);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            CHECK(env.refreshCalls == 2);
+            CHECK(env.lastOpenedIndex == 4);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            controller.shutdown();
+        }
+
+        // 9. Inactive or mismatched-driver panel refusal, and panel error reporting without dropping audio.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.panel("AXE IO ASIO");
+            CHECK(env.panelCalls == 0);
+            CHECK(! controller.lastPanelError().empty());
+
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            controller.panel("Backup ASIO");
+            CHECK(env.panelCalls == 0);
+            CHECK(! controller.lastPanelError().empty());
+
+            env.failPanel = true;
+            controller.panel("AXE IO ASIO");
+            CHECK(env.panelCalls == 1);
+            CHECK(! controller.lastPanelError().empty());
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            controller.shutdown();
+        }
+    }
+
+    void testCommit()
+    {
+        const AudioSettings good { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        const AudioSettings next { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+
+        // 1. Restore / confirmed persistence: never saves on start, contention, rollback, invalidation, or repeat tick.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(true));
+            controller.apply(good);
+            CHECK(env.saveCalls == 0);
+
+            // Callbacks with skips only (processedBlocks == 0) must not save.
+            env.state->stats.recordCallbackFrames(128, 128);
+            env.state->stats.hostSkips.fetch_add(1, std::memory_order_relaxed);
+            controller.tick();
+            CHECK(env.saveCalls == 0);
+
+            // First confirmed processed block saves exactly once.
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            CHECK(env.saveCalls == 1);
+            CHECK(env.savedSettings.size() == 1 && env.savedSettings[0] == good);
+
+            // Repeated ticks while Playing do not save again.
+            env.state->stats.processedBlocks.fetch_add(5, std::memory_order_release);
+            env.nowMs += 100;
+            controller.tick();
+            CHECK(env.saveCalls == 1);
+            controller.shutdown();
+
+            // Failed candidate rollback must NOT save.
+            FakeAsioEnv env2;
+            AsioSessionHooks hooks = env2.makeHooks(true);
+            int failOnce = 1;
+            const auto basePrepare = hooks.preparePlugin;
+            hooks.preparePlugin = [&](const StreamReport& r, const AudioSettings& s, AsioAttempt& a, std::string& err)
+            {
+                if (failOnce > 0 && s.frames == 64)
+                {
+                    --failOnce;
+                    err = "configure rejected";
+                    return false;
+                }
+                return basePrepare(r, s, a, err);
+            };
+            AsioSessionController c2(std::move(hooks));
+            c2.apply(good);
+            env2.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            c2.tick();
+            CHECK(env2.saveCalls == 1);
+
+            c2.apply(next); // fails configure -> rolls back to good
+            env2.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            c2.tick();
+            CHECK(std::holds_alternative<Playing>(c2.playback()));
+            CHECK(env2.saveCalls == 1); // rollback did NOT save
+
+            // Delayed invalidation reopen must NOT save.
+            env2.generation.fetch_add(1, std::memory_order_release);
+            c2.tick();
+            env2.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            c2.tick();
+            CHECK(env2.saveCalls == 1);
+
+            // Save failure reports error while keeping audio playing.
+            env2.failSave = true;
+            c2.apply(next);
+            env2.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            c2.tick();
+            CHECK(std::holds_alternative<Playing>(c2.playback()));
+            CHECK(env2.saveErrorCalls == 1);
+            CHECK(! c2.lastSaveError().empty());
+            c2.shutdown();
+        }
+
+        // 2. Positional launch (persistConfirmed = false) bypasses save until user Apply enables persistence.
+        {
+            FakeAsioEnv env;
+            AsioSessionController controller(env.makeHooks(false));
+            controller.apply(good);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+            CHECK(env.saveCalls == 0);
+
+            controller.setPersistConfirmed(true);
+            controller.apply(next);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(env.saveCalls == 1);
+            CHECK(env.savedSettings.size() == 1 && env.savedSettings[0] == next);
+            controller.shutdown();
+        }
+    }
+
+    void testSettingsDialog()
+    {
+        const AsioDeviceDescriptor sixOut {
+            .index = 0, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6
+        };
+        const AsioDeviceDescriptor oddOut {
+            .index = 1, .name = "Five Out ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 5
+        };
+        const AsioDeviceDescriptor twoOut {
+            .index = 2, .name = "Stereo ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 2
+        };
+        const AsioDeviceDescriptor monoOut {
+            .index = 3, .name = "Mono ASIO", .isAsio = true, .maxInputChannels = 1, .maxOutputChannels = 1
+        };
+
+        // 1. Available output pair starts per device.
+        CHECK((availableOutputPairStarts(sixOut) == std::vector<int> { 1, 3, 5 }));
+        CHECK((availableOutputPairStarts(oddOut) == std::vector<int> { 1, 3 }));
+        CHECK((availableOutputPairStarts(twoOut) == std::vector<int> { 1 }));
+        CHECK(availableOutputPairStarts(monoOut).empty());
+
+        // 2. Reject invalid output pair after switching from 6-output driver (5-6) to 2-output driver.
+        const std::array<AsioDeviceDescriptor, 2> devs { sixOut, twoOut };
+        AudioSettings draft { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 5, .frames = 128 };
+        CHECK(isDraftValid(draft, devs));
+        draft.driver = "Stereo ASIO";
+        CHECK(! isDraftValid(draft, devs));
+        draft.firstOutput = 1;
+        CHECK(isDraftValid(draft, devs));
+
+        // 3. totalLatencyMs: never sums missing, negative, or non-finite latency as zero.
+        {
+            const StreamReport complete {
+                .rate = 48000.0, .driverFrames = 128, .inputMs = 2.5, .outputMs = 3.25, .pluginSamples = 16
+            };
+            const auto sum = totalLatencyMs(complete);
+            CHECK(sum.has_value() && std::fabs(*sum - 5.75) < 1e-6);
+
+            const StreamReport missingIn {
+                .rate = 48000.0, .driverFrames = 128, .inputMs = std::nullopt, .outputMs = 3.25, .pluginSamples = 16
+            };
+            CHECK(! totalLatencyMs(missingIn).has_value());
+
+            const StreamReport missingOut {
+                .rate = 48000.0, .driverFrames = 128, .inputMs = 2.5, .outputMs = std::nullopt, .pluginSamples = 16
+            };
+            CHECK(! totalLatencyMs(missingOut).has_value());
+
+            const StreamReport negative {
+                .rate = 48000.0, .driverFrames = 128, .inputMs = -1.0, .outputMs = 2.0, .pluginSamples = 16
+            };
+            CHECK(! totalLatencyMs(negative).has_value());
+
+            const StreamReport nonFinite { .rate = 48000.0,
+                                           .driverFrames = 128,
+                                           .inputMs = std::numeric_limits<double>::quiet_NaN(),
+                                           .outputMs = 2.0,
+                                           .pluginSamples = 16 };
+            CHECK(! totalLatencyMs(nonFinite).has_value());
+        }
+
+        // 4. Dialog actions: disabled mid-transition, inactive/mismatched panel refusal, unavailable device,
+        //    draft cancel leaves playing audio untouched, startup cancel leaves Idle.
+        {
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            std::optional<DialogActions> actionsMidTransition;
+            env.onStateChanged = [&](FakeAsioEnv&)
+            {
+                if (controllerPtr != nullptr && controllerPtr->busy() && ! actionsMidTransition.has_value())
+                {
+                    actionsMidTransition = dialogActions(
+                        *controllerPtr,
+                        AudioSettings { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 });
+                }
+            };
+
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+
+            // Idle before launch (e.g. invalid settings recovery): Retry enabled, Apply disabled until device list
+            // is refreshed, Cancel enabled (startup cancel leaves Idle).
+            controller.setIdleError("invalid saved file");
+            const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+            const DialogActions idleActions = dialogActions(controller, initial);
+            CHECK(! idleActions.canApply);
+            CHECK(idleActions.canRetry);
+            CHECK(! idleActions.canOpenPanel);
+            CHECK(idleActions.canCancel);
+
+            controller.apply(initial);
+            CHECK(actionsMidTransition.has_value());
+            if (actionsMidTransition.has_value())
+            {
+                CHECK(! actionsMidTransition->canApply);
+                CHECK(! actionsMidTransition->canRetry);
+                CHECK(! actionsMidTransition->canOpenPanel);
+                CHECK(! actionsMidTransition->canCancel);
+            }
+
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+            CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+            SettingsDialog dialog { .draft = initial, .live = controller.report() };
+            const DialogActions playingSame = dialogActions(controller, dialog.draft);
+            CHECK(playingSame.canApply);
+            CHECK(! playingSame.canRetry);
+            CHECK(playingSame.canOpenPanel);
+            CHECK(playingSame.canCancel);
+
+            // Editing draft to a different driver disables ASIO Control Panel; Cancel discards draft.
+            dialog.draft.driver = "Backup ASIO";
+            dialog.draft.firstOutput = 3;
+            const DialogActions playingDiffInvalid = dialogActions(controller, dialog.draft);
+            CHECK(! playingDiffInvalid.canApply);
+            CHECK(! playingDiffInvalid.canOpenPanel);
+
+            dialog.draft.firstOutput = 1;
+            const DialogActions playingDiffValid = dialogActions(controller, dialog.draft);
+            CHECK(playingDiffValid.canApply);
+            CHECK(! playingDiffValid.canOpenPanel);
+
+            // Discarding draft keeps controller Playing on initial settings.
+            dialog.draft = initial;
+            if (const auto* p = std::get_if<Playing>(&controller.playback()))
+                CHECK(p->current == initial);
+
+            controller.shutdown();
+            const DialogActions closedActions = dialogActions(controller, initial);
+            CHECK(! closedActions.canApply);
+            CHECK(! closedActions.canRetry);
+            CHECK(! closedActions.canOpenPanel);
         }
     }
 
@@ -1765,14 +2091,10 @@ int main()
         testOutputSelectors();
         testSettingsFile();
         testRender();
-        testLifetimeActiveCallbackThroughStop();
-        testLifetimeStartupFailures();
-        testLifetimeEditorCloseBeforeLoop();
-        testLifetimeRepeatedClose();
-        testLifetimeCloseFailurePreservesResources();
-        testLifetimeWatchdogTimeoutAndFatalCallback();
-        testLifetimeStopTimeoutPreservesResources();
-        testLifetimePartialStartupCleanup();
+        testRestart();
+        testRecovery();
+        testCommit();
+        testSettingsDialog();
         testGateDecrementIsFinalAccess();
 #if defined(SOUNDOR_PATCHED_PA_ASIO_FILE) && defined(SOUNDOR_UPSTREAM_PA_ASIO_FILE)
         testPortAudioBackendAdaptation();

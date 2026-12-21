@@ -112,7 +112,9 @@ namespace
 int main(int argc, char** argv)
 {
 #if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
-    if (argc >= 2 && (std::string_view(argv[1]) == "--asio-list" || std::string_view(argv[1]) == "--asio"))
+    if (argc >= 2
+        && (std::string_view(argv[1]) == "--asio-list" || std::string_view(argv[1]) == "--asio"
+            || std::string_view(argv[1]) == "--asio-settings"))
     {
         try
         {
@@ -128,7 +130,9 @@ int main(int argc, char** argv)
             std::fprintf(stderr,
                          "soundor-vst3-host: %s\n"
                          "usage: soundor-vst3-host --asio-list\n"
-                         "       soundor-vst3-host --asio <bundle> <driver> <input> <frames>\n",
+                         "       soundor-vst3-host --asio <bundle> <driver> <input> <frames>\n"
+                         "       soundor-vst3-host --asio-settings <bundle> [--driver <name>] [--input <n>] "
+                         "[--frames <n>]\n",
                          error.what());
             return 64;
         }
