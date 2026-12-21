@@ -114,12 +114,12 @@ int main(int argc, char** argv)
 #if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
     if (argc >= 2 && (std::string_view(argv[1]) == "--asio-list" || std::string_view(argv[1]) == "--asio"))
     {
-        std::vector<std::string_view> asioArgs;
-        asioArgs.reserve(static_cast<size_t>(argc - 1));
-        for (int i = 1; i < argc; ++i)
-            asioArgs.emplace_back(argv[i]);
         try
         {
+            std::vector<std::string_view> asioArgs;
+            asioArgs.reserve(static_cast<size_t>(argc - 1));
+            for (int i = 1; i < argc; ++i)
+                asioArgs.emplace_back(argv[i]);
             const Request request = parseAsio(asioArgs);
             return runAsio(request);
         }
@@ -131,6 +131,11 @@ int main(int argc, char** argv)
                          "       soundor-vst3-host --asio <bundle> <driver> <input> <frames>\n",
                          error.what());
             return 64;
+        }
+        catch (const std::exception& error)
+        {
+            std::fprintf(stderr, "soundor-vst3-host: %s\n", error.what());
+            return 1;
         }
     }
 #endif

@@ -166,20 +166,30 @@ namespace soundor::vst3host
             return result_;
         };
 
-        if (hooks_.initAudioBackend && ! hooks_.initAudioBackend(error))
-            return fail("failed to initialize ASIO audio backend");
-        audioBackendInitialized_ = true;
+        if (hooks_.initAudioBackend)
+        {
+            audioBackendEntered_ = true;
+            if (! hooks_.initAudioBackend(error))
+                return fail("failed to initialize ASIO audio backend");
+        }
 
-        if (hooks_.openStream && ! hooks_.openStream(error))
-            return fail("failed to open ASIO stream");
-        streamOpened_ = true;
+        if (hooks_.openStream)
+        {
+            streamOpenEntered_ = true;
+            if (! hooks_.openStream(error))
+                return fail("failed to open ASIO stream");
+        }
 
-        if (hooks_.loadPlugin && ! hooks_.loadPlugin(error))
-            return fail("failed to load VST3 plugin");
-        pluginLoaded_ = true;
+        if (hooks_.loadPlugin)
+        {
+            pluginLoadEntered_ = true;
+            if (! hooks_.loadPlugin(error))
+                return fail("failed to load VST3 plugin");
+        }
 
         if (hooks_.openEditor)
         {
+            editorOpenEntered_ = true;
             auto onClosed = [this, alive = alive_]
             {
                 if (alive->load(std::memory_order_acquire))
@@ -187,14 +197,16 @@ namespace soundor::vst3host
             };
             if (! hooks_.openEditor(std::move(onClosed), error))
                 return fail("failed to open plugin editor");
-            editorOpened_ = true;
         }
 
         if (! exitLatched_)
         {
-            if (hooks_.startStream && ! hooks_.startStream(error))
-                return fail("failed to start ASIO stream");
-            streamStarted_ = true;
+            if (hooks_.startStream)
+            {
+                streamStartEntered_ = true;
+                if (! hooks_.startStream(error))
+                    return fail("failed to start ASIO stream");
+            }
 
             if (hooks_.startTimer)
             {
@@ -264,9 +276,9 @@ namespace soundor::vst3host
             hooks_.gate->beginShutdown();
 
         bool streamClean = true;
-        if (streamStarted_ && hooks_.stopStream && ! hooks_.stopStream())
+        if (streamStartEntered_ && hooks_.stopStream && ! hooks_.stopStream())
             streamClean = false;
-        if (streamOpened_ && streamClean && hooks_.closeStream && ! hooks_.closeStream())
+        if (streamOpenEntered_ && streamClean && hooks_.closeStream && ! hooks_.closeStream())
             streamClean = false;
 
         if (! streamClean)
@@ -279,15 +291,15 @@ namespace soundor::vst3host
             return;
         }
 
-        if (streamStarted_ && hooks_.gate != nullptr)
+        if (streamStartEntered_ && hooks_.gate != nullptr)
             hooks_.gate->waitForCallbacksToFinish();
-        if (editorOpened_ && hooks_.closeEditor)
+        if (editorOpenEntered_ && hooks_.closeEditor)
             hooks_.closeEditor();
-        if (streamOpened_ && hooks_.destroyCallbackState)
+        if (streamOpenEntered_ && hooks_.destroyCallbackState)
             hooks_.destroyCallbackState();
-        if (pluginLoaded_ && hooks_.destroyPlugin)
+        if (pluginLoadEntered_ && hooks_.destroyPlugin)
             hooks_.destroyPlugin();
-        if (audioBackendInitialized_ && hooks_.terminateAudioBackend)
+        if (audioBackendEntered_ && hooks_.terminateAudioBackend)
             hooks_.terminateAudioBackend();
         if (hooks_.uninitOle)
             hooks_.uninitOle();

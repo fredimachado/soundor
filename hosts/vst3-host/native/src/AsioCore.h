@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -148,8 +149,9 @@ namespace soundor::vst3host
         return true;
     }
 
-    /** Lock-free hot-path active-callback tracker with C++20 atomic wait for
-        deterministic shutdown completion without sleeping. */
+    /** Lock-free active-callback tracker whose release decrement is the
+        callback's final access to the gate, so the UI thread may safely destroy
+        the gate and callback-owned state as soon as activeCount reaches 0. */
     class AsioCallbackGate
     {
     public:
@@ -163,11 +165,9 @@ namespace soundor::vst3host
 
             ~Scope() noexcept
             {
-                if (gate_.active_.fetch_sub(1, std::memory_order_seq_cst) == 1
-                    && gate_.shuttingDown_.load(std::memory_order_seq_cst))
-                {
-                    gate_.active_.notify_all();
-                }
+                // Final access to gate_: once the UI thread acquires 0 it may
+                // destroy the gate immediately without racing on any member.
+                gate_.active_.fetch_sub(1, std::memory_order_release);
             }
 
             Scope(const Scope&) = delete;
@@ -184,44 +184,17 @@ namespace soundor::vst3host
 
         void beginShutdown() noexcept { shuttingDown_.store(true, std::memory_order_seq_cst); }
         [[nodiscard]] bool shuttingDown() const noexcept { return shuttingDown_.load(std::memory_order_seq_cst); }
-        [[nodiscard]] int activeCount() const noexcept { return active_.load(std::memory_order_seq_cst); }
+        [[nodiscard]] int activeCount() const noexcept { return active_.load(std::memory_order_acquire); }
 
         void waitForCallbacksToFinish() noexcept
         {
-            waiting_.store(true, std::memory_order_seq_cst);
-            wakeWaitObserver();
-            int current = active_.load(std::memory_order_seq_cst);
-            while (current > 0)
-            {
-                active_.wait(current, std::memory_order_seq_cst);
-                current = active_.load(std::memory_order_seq_cst);
-            }
-            waiting_.store(false, std::memory_order_seq_cst);
-        }
-
-        void wakeWaitObserver() noexcept
-        {
-            waitSignal_.fetch_add(1, std::memory_order_seq_cst);
-            waitSignal_.notify_all();
-        }
-
-        template <class Pred>
-        void waitUntilWaitingOr(Pred&& pred) noexcept
-        {
-            while (! waiting_.load(std::memory_order_seq_cst) && ! pred())
-            {
-                const int seen = waitSignal_.load(std::memory_order_seq_cst);
-                if (waiting_.load(std::memory_order_seq_cst) || pred())
-                    break;
-                waitSignal_.wait(seen, std::memory_order_seq_cst);
-            }
+            while (active_.load(std::memory_order_acquire) > 0)
+                std::this_thread::yield();
         }
 
     private:
         std::atomic<bool> shuttingDown_ { false };
         std::atomic<int> active_ { 0 };
-        std::atomic<bool> waiting_ { false };
-        std::atomic<int> waitSignal_ { 0 };
     };
 
     struct AsioStats
@@ -311,11 +284,11 @@ namespace soundor::vst3host
 
         AsioSessionHooks hooks_;
         std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
-        bool audioBackendInitialized_ = false;
-        bool streamOpened_ = false;
-        bool pluginLoaded_ = false;
-        bool editorOpened_ = false;
-        bool streamStarted_ = false;
+        bool audioBackendEntered_ = false;
+        bool streamOpenEntered_ = false;
+        bool pluginLoadEntered_ = false;
+        bool editorOpenEntered_ = false;
+        bool streamStartEntered_ = false;
         bool timerStarted_ = false;
         bool exitLatched_ = false;
         bool shutdownDone_ = false;

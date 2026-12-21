@@ -52,7 +52,7 @@ namespace soundor::vst3host
                 {
                     message += " (host: ";
                     message += hostInfo->errorText;
-                    message += ")";
+                    message += ')';
                 }
             }
             return message;
@@ -126,7 +126,7 @@ namespace soundor::vst3host
                 AsioDriverList& list;
                 int32_t id;
                 ~DriverGuard() { list.asioCloseDriver(id); }
-            } guard { drivers, matchId };
+            } guard { .list = drivers, .id = matchId };
 
             if (driver->init(GetDesktopWindow()) != ASIOTrue)
             {
@@ -184,7 +184,7 @@ namespace soundor::vst3host
                 return paAbort;
 
             const AsioCallbackGate::Scope scope(state->gate);
-            const size_t frames = static_cast<size_t>(frameCount);
+            const auto frames = static_cast<size_t>(frameCount);
 
             const auto* rawIns = static_cast<const float* const*>(inputBuffer);
             auto* rawOuts = static_cast<float* const*>(outputBuffer);
@@ -324,7 +324,9 @@ namespace soundor::vst3host
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             ensureCpuRendererIfUnset();
             const HRESULT oleResult = OleInitialize(nullptr);
-            const bool oleInitialized = SUCCEEDED(oleResult);
+            bool oleInitialized = SUCCEEDED(oleResult);
+            bool paInitialized = false;
+            bool streamStarted = false;
 
             auto loop = EventLoop::create(true);
             auto state = std::make_unique<AsioCallbackState>();
@@ -362,6 +364,7 @@ namespace soundor::vst3host
                     error = "PortAudio initialization failed: " + paErrorText(initErr);
                     return false;
                 }
+                paInitialized = true;
                 if (Pa_HostApiTypeIdToHostApiIndex(paASIO) < 0)
                 {
                     error = "PortAudio ASIO host API is unavailable in this build";
@@ -382,9 +385,7 @@ namespace soundor::vst3host
                                                             &maxBuf, &prefBuf, &gran)
                              == paNoError;
 
-                if (! queryCurrentAsioSampleRate(selected.name, currentRate, error))
-                    return false;
-                return true;
+                return queryCurrentAsioSampleRate(selected.name, currentRate, error);
             };
 
             hooks.openStream = [&](std::string& error)
@@ -449,7 +450,7 @@ namespace soundor::vst3host
                 try
                 {
                     PluginCallbacks callbacks;
-                    callbacks.emit = [queuedAlive, &onEditorClosed](const std::string& event, Json /*params*/)
+                    callbacks.emit = [queuedAlive, &onEditorClosed](const std::string& event, const Json& /*params*/)
                     {
                         if (! queuedAlive->load(std::memory_order_acquire))
                             return;
@@ -466,8 +467,8 @@ namespace soundor::vst3host
                     setup.sampleRate = reportedRate;
                     setup.blockSize = static_cast<int32>(state->renderState.capacity);
                     setup.processMode = Vst::kRealtime;
-                    setup.inputs = { BusRequest { Vst::SpeakerArr::kMono, true } };
-                    setup.outputs = { BusRequest { Vst::SpeakerArr::kStereo, true } };
+                    setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
+                    setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
 
                     plugin->load(play.bundle, "", "", setup);
                     if (plugin->mainInputChannels() != 1 || plugin->mainOutputChannels() != 2)
@@ -527,6 +528,7 @@ namespace soundor::vst3host
                     error = "failed to start ASIO stream on \"" + selected.name + "\": " + paErrorText(startErr);
                     return false;
                 }
+                streamStarted = true;
                 startTime = std::chrono::steady_clock::now();
 
                 std::fprintf(stderr,
@@ -577,12 +579,12 @@ namespace soundor::vst3host
             };
             hooks.closeEditor = [&]
             {
-                if (plugin)
+                if (plugin && plugin->editorOpen())
                     plugin->closeEditor();
             };
             hooks.stopStream = [&]
             {
-                if (stream == nullptr)
+                if (! streamStarted || stream == nullptr)
                     return true;
                 const PaError err = Pa_StopStream(stream);
                 if (err != paNoError)
@@ -590,6 +592,7 @@ namespace soundor::vst3host
                     std::fprintf(stderr, "soundor-vst3-host: Pa_StopStream failed: %s\n", paErrorText(err).c_str());
                     return false;
                 }
+                streamStarted = false;
                 return true;
             };
             hooks.closeStream = [&]
@@ -631,15 +634,28 @@ namespace soundor::vst3host
 
             hooks.destroyCallbackState = [&]
             {
-                snapshotStats();
-                state.reset();
+                if (state)
+                {
+                    snapshotStats();
+                    state.reset();
+                }
             };
             hooks.destroyPlugin = [&] { plugin.reset(); };
-            hooks.terminateAudioBackend = [&] { Pa_Terminate(); };
+            hooks.terminateAudioBackend = [&]
+            {
+                if (paInitialized)
+                {
+                    Pa_Terminate();
+                    paInitialized = false;
+                }
+            };
             hooks.uninitOle = [&]
             {
                 if (oleInitialized)
+                {
                     OleUninitialize();
+                    oleInitialized = false;
+                }
             };
 
             AsioSessionController controller(std::move(hooks));
@@ -649,10 +665,14 @@ namespace soundor::vst3host
             {
                 if (state)
                     snapshotStats();
-                // Intentionally retain callback-owned resources when stop/close failed
-                // so any in-flight or late driver callback cannot hit freed memory.
-                (void)state.release();
-                (void)plugin.release();
+                // Retain callback-owned resources for process lifetime when
+                // stop/close failed so an in-flight or late driver callback
+                // cannot touch freed memory.
+                static auto* const preserved = new std::vector<void*>();
+                if (state)
+                    preserved->push_back(state.release());
+                if (plugin)
+                    preserved->push_back(plugin.release());
             }
             else if (state)
             {

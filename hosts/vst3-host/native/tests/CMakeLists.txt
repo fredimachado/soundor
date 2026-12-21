@@ -17,6 +17,11 @@ add_executable(soundor_vst3_host_asio_test
   ../src/AsioCore.cpp)
 target_include_directories(soundor_vst3_host_asio_test PRIVATE ../src)
 target_link_libraries(soundor_vst3_host_asio_test PRIVATE Threads::Threads)
+if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
+  target_compile_definitions(soundor_vst3_host_asio_test PRIVATE
+    SOUNDOR_PATCHED_PA_ASIO_FILE="${SOUNDOR_PATCHED_PA_ASIO_FILE}"
+    SOUNDOR_UPSTREAM_PA_ASIO_FILE="${SOUNDOR_UPSTREAM_PA_ASIO_FILE}")
+endif()
 soundor_vst3_host_warnings(soundor_vst3_host_asio_test)
 add_test(NAME soundor_vst3_host_asio_test COMMAND soundor_vst3_host_asio_test)
 

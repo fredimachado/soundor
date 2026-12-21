@@ -241,49 +241,100 @@ if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
   add_library(ASIO::host INTERFACE IMPORTED)
   target_link_libraries(ASIO::host INTERFACE soundor_asio_sdk)
 
-  # Adapt PortAudio pa_asio.cpp for ASIO SDK 2.3.5 ASIOInt32 signatures
-  # (upstream PortAudio PR #1210; idempotent across reconfigures).
-  set(soundor_pa_asio "${SOUNDOR_PORTAUDIO_DIR}/src/hostapi/asio/pa_asio.cpp")
-  file(READ "${soundor_pa_asio}" soundor_pa_asio_src)
-  set(soundor_pa_asio_updated "${soundor_pa_asio_src}")
-  string(REPLACE
+  # Generate a private adapted pa_asio.cpp in CMAKE_BINARY_DIR without modifying
+  # SOUNDOR_PORTAUDIO_DIR (safe for external source overrides and repeatable
+  # across reconfigures). Fails closed if any expected upstream anchor changes.
+  function(soundor_pa_replace_required var old new label)
+    string(FIND "${${var}}" "${old}" pos)
+    if(pos EQUAL -1)
+      message(FATAL_ERROR "PortAudio pa_asio.cpp adaptation failed (${label}): expected upstream pattern not found")
+    endif()
+    string(REPLACE "${old}" "${new}" updated "${${var}}")
+    set(${var} "${updated}" PARENT_SCOPE)
+  endfunction()
+
+  set(SOUNDOR_UPSTREAM_PA_ASIO_FILE "${SOUNDOR_PORTAUDIO_DIR}/src/hostapi/asio/pa_asio.cpp")
+  set(SOUNDOR_PATCHED_PA_ASIO_FILE "${CMAKE_BINARY_DIR}/generated/portaudio/pa_asio.cpp")
+  file(READ "${SOUNDOR_UPSTREAM_PA_ASIO_FILE}" soundor_pa_asio_src)
+  string(REPLACE "\r\n" "\n" soundor_pa_asio_updated "${soundor_pa_asio_src}")
+
+  # 1. ASIO SDK 2.3.5 ASIOInt32 signatures (upstream PortAudio PR #1210).
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "static void bufferSwitch(long index, ASIOBool processNow);"
     "static void bufferSwitch(ASIOInt32 index, ASIOBool processNow);"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 bufferSwitch decl")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, long index, ASIOBool processNow);"
     "static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, ASIOInt32 index, ASIOBool processNow);"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 bufferSwitchTimeInfo decl")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "static long asioMessages(long selector, long value, void* message, double* opt);"
     "static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt);"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 asioMessages decl")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "    long inputChannelCount, outputChannelCount;\n    long bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;"
     "    ASIOInt32 inputChannelCount, outputChannelCount;\n    ASIOInt32 bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 PaAsioDriverInfo")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "    long asioInputLatencyFrames, asioOutputLatencyFrames;"
     "    ASIOInt32 asioInputLatencyFrames, asioOutputLatencyFrames;"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 PaAsioStream latencies")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "    long numSources=32;"
     "    ASIOInt32 numSources=32;"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 numSources")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "static void bufferSwitch(long index, ASIOBool directProcess)"
     "static void bufferSwitch(ASIOInt32 index, ASIOBool directProcess)"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 bufferSwitch def")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, long index, ASIOBool directProcess )"
     "static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, ASIOInt32 index, ASIOBool directProcess )"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  string(REPLACE
+    "ASIOInt32 bufferSwitchTimeInfo def")
+  soundor_pa_replace_required(soundor_pa_asio_updated
     "static long asioMessages(long selector, long value, void* message, double* opt)"
     "static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt)"
-    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
-  if(NOT "${soundor_pa_asio_updated}" STREQUAL "${soundor_pa_asio_src}")
-    file(WRITE "${soundor_pa_asio}" "${soundor_pa_asio_updated}")
+    "ASIOInt32 asioMessages def")
+
+  # 2. Never mutate the ASIO driver's sample rate: reject any current-rate mismatch
+  #    before calling ASIOSetSampleRate (closes query-to-open clock-change race).
+  soundor_pa_replace_required(soundor_pa_asio_updated
+    "    if (oldRate != sampleRate){\n        /* Set sample rate */\n\n        PA_DEBUG((\"before ASIOSetSampleRate(%f)\\n\",sampleRate));\n\n        /*\n            If you have problems with some drivers when externally clocked,\n            try switching on the following line and commenting out the one after it.\n            See IsUsingExternalClockSource() for more info.\n        */\n        //if( IsUsingExternalClockSource() ){\n        if( false ){\n            asioError = ASIOSetSampleRate( 0 );\n        }else{\n            asioError = ASIOSetSampleRate( sampleRate );\n        }\n        if( asioError != ASE_OK )\n        {\n            result = paInvalidSampleRate;\n            PA_DEBUG((\"ERROR: ASIOSetSampleRate: %s\\n\", PaAsio_GetAsioErrorText(asioError) ));\n            goto error;\n        }\n        PA_DEBUG((\"after ASIOSetSampleRate(%f)\\n\",sampleRate));\n    }"
+    "    if (oldRate != sampleRate){\n        result = paInvalidSampleRate;\n        PA_DEBUG((\"ERROR: refusing sample rate change to %f; driver rate is %f\\n\", sampleRate, oldRate));\n        goto error;\n    }"
+    "non-mutating ValidateAndSetSampleRate")
+
+  # 3. Propagate paTimedOut when EnsureCallbackHasCompleted times out with an
+  #    in-flight callback on both StopStream and AbortStream so callers do not
+  #    close and free stream buffers under a live callback.
+  soundor_pa_replace_required(soundor_pa_asio_updated
+    "static void EnsureCallbackHasCompleted( PaAsioStream *stream )\n{\n    // make sure that the callback is not still in-flight after ASIOStop()\n    // returns. This has been observed to happen on the Hoontech DSP24 for\n    // example.\n    int count = 2000;  // only wait for 2 seconds, rather than hanging.\n    while( stream->reenterCount != -1 && count > 0 )\n    {\n        Sleep(1);\n        --count;\n    }\n}"
+    "static PaError EnsureCallbackHasCompleted( PaAsioStream *stream )\n{\n    // make sure that the callback is not still in-flight after ASIOStop()\n    // returns. This has been observed to happen on the Hoontech DSP24 for\n    // example.\n    int count = 2000;  // only wait for 2 seconds, rather than hanging.\n    while( stream->reenterCount != -1 && count > 0 )\n    {\n        Sleep(1);\n        --count;\n    }\n    return stream->reenterCount == -1 ? paNoError : paTimedOut;\n}"
+    "EnsureCallbackHasCompleted return status")
+  soundor_pa_replace_required(soundor_pa_asio_updated
+    "    asioError = ASIOStop();\n    if( asioError == ASE_OK )\n    {\n        EnsureCallbackHasCompleted( stream );\n    }"
+    "    asioError = ASIOStop();\n    if( asioError == ASE_OK )\n    {\n        PaError callbackResult = EnsureCallbackHasCompleted( stream );\n        if( callbackResult != paNoError )\n            result = callbackResult;\n    }"
+    "StopStream/AbortStream callback completion timeout propagation")
+
+  # Fail-closed verification on the generated source.
+  string(FIND "${soundor_pa_asio_updated}" "ASIOSetSampleRate(" soundor_pa_set_sr_pos)
+  if(NOT soundor_pa_set_sr_pos EQUAL -1)
+    message(FATAL_ERROR "PortAudio pa_asio.cpp adaptation failed: ASIOSetSampleRate() call remained")
+  endif()
+  string(FIND "${soundor_pa_asio_updated}" "        EnsureCallbackHasCompleted( stream );" soundor_pa_unchecked_wait)
+  if(NOT soundor_pa_unchecked_wait EQUAL -1)
+    message(FATAL_ERROR "PortAudio pa_asio.cpp adaptation failed: unchecked EnsureCallbackHasCompleted() call remained")
+  endif()
+
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/portaudio")
+  set(soundor_write_pa_asio TRUE)
+  if(EXISTS "${SOUNDOR_PATCHED_PA_ASIO_FILE}")
+    file(READ "${SOUNDOR_PATCHED_PA_ASIO_FILE}" soundor_existing_pa_asio)
+    if("${soundor_existing_pa_asio}" STREQUAL "${soundor_pa_asio_updated}")
+      set(soundor_write_pa_asio FALSE)
+    endif()
+  endif()
+  if(soundor_write_pa_asio)
+    file(WRITE "${SOUNDOR_PATCHED_PA_ASIO_FILE}" "${soundor_pa_asio_updated}")
   endif()
 
   function(soundor_vst3_host_portaudio)
@@ -303,6 +354,25 @@ if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
     set(PA_USE_JACK OFF CACHE BOOL "" FORCE)
     set(PA_USE_SKELETON OFF CACHE BOOL "" FORCE)
     add_subdirectory("${SOUNDOR_PORTAUDIO_DIR}" "${CMAKE_BINARY_DIR}/_deps/portaudio-build" EXCLUDE_FROM_ALL SYSTEM)
+
+    # Swap upstream pa_asio.cpp for our generated adapted copy inside build/.
+    get_target_property(pa_sources portaudio SOURCES)
+    set(pa_sources_updated "")
+    set(pa_replaced FALSE)
+    foreach(src IN LISTS pa_sources)
+      if(src STREQUAL "src/hostapi/asio/pa_asio.cpp" OR src MATCHES "src/hostapi/asio/pa_asio\\.cpp$")
+        list(APPEND pa_sources_updated "${SOUNDOR_PATCHED_PA_ASIO_FILE}")
+        set(pa_replaced TRUE)
+      else()
+        list(APPEND pa_sources_updated "${src}")
+      endif()
+    endforeach()
+    if(NOT pa_replaced)
+      message(FATAL_ERROR "PortAudio target did not contain src/hostapi/asio/pa_asio.cpp; refusing unadapted build")
+    endif()
+    set_target_properties(portaudio PROPERTIES SOURCES "${pa_sources_updated}")
+    target_include_directories(portaudio PRIVATE "${SOUNDOR_PORTAUDIO_DIR}/src/hostapi/asio")
+
     if(MSVC)
       target_compile_options(portaudio PRIVATE /W0)
     else()

@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -155,14 +157,46 @@ namespace
     void testSelectDevice()
     {
         const std::vector<AsioDeviceDescriptor> devices {
-            { 0, "AXE IO ASIO", false, 4, 4 }, // Wrong backend (e.g. WASAPI) with same name
-            { 1, "AXE IO ASIO", true, 2, 2 },  // Valid ASIO device
-            { 2, "MonoIn ASIO", true, 1, 2 },  // Single-input ASIO device
-            { 3, "MonoOut ASIO", true, 2, 1 }, // Insufficient outputs
-            { 4, "Dup ASIO", true, 2, 2 },     // Duplicate ASIO name #1
-            { 5, "Dup ASIO", true, 4, 4 },     // Duplicate ASIO name #2
-            { 6, "WASAPI Only", false, 2, 2 }, // Wrong backend only
-            { 7, "Quad ASIO", true, 4, 4 },    // 4-input ASIO device
+            { .index = 0,
+              .name = "AXE IO ASIO",
+              .isAsio = false,
+              .maxInputChannels = 4,
+              .maxOutputChannels = 4 }, // Wrong backend (e.g. WASAPI) with same name
+            { .index = 1,
+              .name = "AXE IO ASIO",
+              .isAsio = true,
+              .maxInputChannels = 2,
+              .maxOutputChannels = 2 }, // Valid ASIO device
+            { .index = 2,
+              .name = "MonoIn ASIO",
+              .isAsio = true,
+              .maxInputChannels = 1,
+              .maxOutputChannels = 2 }, // Single-input ASIO device
+            { .index = 3,
+              .name = "MonoOut ASIO",
+              .isAsio = true,
+              .maxInputChannels = 2,
+              .maxOutputChannels = 1 }, // Insufficient outputs
+            { .index = 4,
+              .name = "Dup ASIO",
+              .isAsio = true,
+              .maxInputChannels = 2,
+              .maxOutputChannels = 2 }, // Duplicate ASIO name #1
+            { .index = 5,
+              .name = "Dup ASIO",
+              .isAsio = true,
+              .maxInputChannels = 4,
+              .maxOutputChannels = 4 }, // Duplicate ASIO name #2
+            { .index = 6,
+              .name = "WASAPI Only",
+              .isAsio = false,
+              .maxInputChannels = 2,
+              .maxOutputChannels = 2 }, // Wrong backend only
+            { .index = 7,
+              .name = "Quad ASIO",
+              .isAsio = true,
+              .maxInputChannels = 4,
+              .maxOutputChannels = 4 }, // 4-input ASIO device
         };
 
         // List returns only ASIO devices
@@ -226,7 +260,7 @@ namespace
         {
             constexpr size_t capacity = 128;
             constexpr size_t shortFrames = 32;
-            Render state { capacity, 0.0F };
+            Render state { .capacity = capacity, .gain = 0.0F };
 
             std::vector<float> in0(shortFrames, 0.9F);
             std::vector<float> in1(shortFrames, 0.4F);
@@ -302,7 +336,7 @@ namespace
 
         // 2. Clamping finite values to [-1, 1] and sanitizing NaN / +/-inf to 0.
         {
-            Render state { 8, asioMonitorTargetGain };
+            Render state { .capacity = 8, .gain = asioMonitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 5.0F, 5.0F, 5.0F, 5.0F };
             std::array<float, 4> out1 { 5.0F, 5.0F, 5.0F, 5.0F };
@@ -334,7 +368,7 @@ namespace
 
         // 3. Oversized block: clears valid outputs, never calls process, returns false.
         {
-            Render state { 64, asioMonitorTargetGain };
+            Render state { .capacity = 64, .gain = asioMonitorTargetGain };
             std::vector<float> in0(65, 0.5F);
             std::vector<float> out0(65, 3.0F);
             std::vector<float> out1(65, -3.0F);
@@ -360,7 +394,7 @@ namespace
 
         // 4. Invalid pointers & out-of-bounds input index: clears all valid outputs, returns false.
         {
-            Render state { 16, asioMonitorTargetGain };
+            Render state { .capacity = 16, .gain = asioMonitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 2.0F, 2.0F, 2.0F, 2.0F };
             std::array<float, 4> out1 { 2.0F, 2.0F, 2.0F, 2.0F };
@@ -404,7 +438,7 @@ namespace
 
         // 5. Contention (busy): clears stale outputs, resets gain to 0, returns true (non-fatal).
         {
-            Render state { 16, asioMonitorTargetGain };
+            Render state { .capacity = 16, .gain = asioMonitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 9.0F, 9.0F, 9.0F, 9.0F };
             std::array<float, 4> out1 { 9.0F, 9.0F, 9.0F, 9.0F };
@@ -429,7 +463,7 @@ namespace
 
         // 6. Processing failure & exceptions: silenced, gain reset, returns false, no exception escapes.
         {
-            Render state { 16, asioMonitorTargetGain };
+            Render state { .capacity = 16, .gain = asioMonitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 9.0F, 9.0F, 9.0F, 9.0F };
             std::array<float, 4> out1 { 9.0F, 9.0F, 9.0F, 9.0F };
@@ -458,13 +492,14 @@ namespace
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
 
             state.gain = asioMonitorTargetGain;
-            CHECK(! render(state, ins, 0, outs, 4,
-                           [](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
-                           {
-                               l[0] = 0.9F;
-                               r[0] = 0.9F;
-                               throw 42;
-                           }));
+            CHECK(! render(
+                state, ins, 0, outs, 4,
+                [](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                {
+                    l[0] = 0.9F;
+                    r[0] = 0.9F;
+                    throw 42; // NOLINT(bugprone-std-exception-baseclass) -- verify catch(...) on non-std throws
+                }));
             CHECK(state.gain == 0.0F);
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
         }
@@ -483,6 +518,7 @@ namespace
         AsioCallbackGate gate;
         AsioStats stats;
         std::atomic<bool> callbackEntered { false };
+        std::atomic<bool> closeCalled { false };
         std::atomic<bool> allowCallbackExit { false };
         std::atomic<bool> uiDone { false };
         std::atomic<bool> stateDestroyed { false };
@@ -498,7 +534,7 @@ namespace
         hooks.initAudioBackend = [&](std::string&) { return true; };
         hooks.openStream = [&](std::string&) { return true; };
         hooks.loadPlugin = [&](std::string&) { return true; };
-        hooks.openEditor = [&](std::function<void()> onClosed, std::string&)
+        hooks.openEditor = [&](const std::function<void()>& onClosed, std::string&)
         {
             // Close will be requested inside runLoop.
             (void)onClosed;
@@ -523,39 +559,41 @@ namespace
             callbackEntered.wait(false, std::memory_order_seq_cst);
             return true;
         };
-        hooks.startTimer = [&](std::function<void()>) {};
-        hooks.cancelTimer = [&] { order.push_back("cancelTimer"); };
-        hooks.invalidateQueuedWork = [&] { order.push_back("invalidateQueuedWork"); };
+        hooks.startTimer = [&](const std::function<void()>&) {};
+        hooks.cancelTimer = [&] { order.emplace_back("cancelTimer"); };
+        hooks.invalidateQueuedWork = [&] { order.emplace_back("invalidateQueuedWork"); };
         hooks.elapsedMsSinceStart = [] { return uint64_t { 10 }; };
-        hooks.runLoop = [&] { order.push_back("runLoop"); };
+        hooks.runLoop = [&] { order.emplace_back("runLoop"); };
         hooks.quitLoop = [&] {};
-        hooks.closeEditor = [&] { order.push_back("closeEditor"); };
+        hooks.closeEditor = [&] { order.emplace_back("closeEditor"); };
         hooks.stopStream = [&]
         {
-            order.push_back("stopStream");
+            order.emplace_back("stopStream");
             return true;
         };
         hooks.closeStream = [&]
         {
-            order.push_back("closeStream");
+            order.emplace_back("closeStream");
+            closeCalled.store(true, std::memory_order_release);
+            closeCalled.notify_all();
             return true;
         };
         hooks.destroyCallbackState = [&]
         {
-            order.push_back("destroyCallbackState");
+            order.emplace_back("destroyCallbackState");
             if (gate.activeCount() > 0)
                 destroyedWhileCallbackActive.store(true, std::memory_order_seq_cst);
             stateDestroyed.store(true, std::memory_order_seq_cst);
         };
         hooks.destroyPlugin = [&]
         {
-            order.push_back("destroyPlugin");
+            order.emplace_back("destroyPlugin");
             if (gate.activeCount() > 0)
                 destroyedWhileCallbackActive.store(true, std::memory_order_seq_cst);
             pluginDestroyed.store(true, std::memory_order_seq_cst);
         };
-        hooks.terminateAudioBackend = [&] { order.push_back("terminateAudioBackend"); };
-        hooks.uninitOle = [&] { order.push_back("uninitOle"); };
+        hooks.terminateAudioBackend = [&] { order.emplace_back("terminateAudioBackend"); };
+        hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
 
         AsioSessionController controller(std::move(hooks));
         AsioSessionResult result;
@@ -564,12 +602,14 @@ namespace
             {
                 result = controller.run();
                 uiDone.store(true, std::memory_order_seq_cst);
-                gate.wakeWaitObserver();
             });
 
-        // Wait deterministically until the UI thread is either waiting on the
-        // active callback or (under a faulty mutation) has already exited.
-        gate.waitUntilWaitingOr([&] { return uiDone.load(std::memory_order_seq_cst); });
+        // Wait until closeStream() has returned on the UI thread, then yield so
+        // a faulty mutation that skips waitForCallbacksToFinish() would destroy
+        // state before the callback is allowed to exit.
+        closeCalled.wait(false, std::memory_order_acquire);
+        for (int i = 0; i < 64 && ! uiDone.load(std::memory_order_seq_cst); ++i)
+            std::this_thread::yield();
 
         CHECK(! uiDone.load(std::memory_order_seq_cst));
         CHECK(! stateDestroyed.load(std::memory_order_seq_cst));
@@ -607,6 +647,9 @@ namespace
         {
             AsioCallbackGate gate;
             AsioStats stats;
+            bool audioAcquired = false;
+            bool streamAcquired = false;
+            bool pluginAcquired = false;
             bool runLoopCalled = false;
             bool startStreamCalled = false;
             int closeStreamCalls = 0;
@@ -625,6 +668,7 @@ namespace
                     err = "init failed";
                     return false;
                 }
+                audioAcquired = true;
                 return true;
             };
             hooks.openStream = [&](std::string& err)
@@ -634,6 +678,7 @@ namespace
                     err = "open failed";
                     return false;
                 }
+                streamAcquired = true;
                 return true;
             };
             hooks.loadPlugin = [&](std::string& err)
@@ -643,9 +688,10 @@ namespace
                     err = "load failed";
                     return false;
                 }
+                pluginAcquired = true;
                 return true;
             };
-            hooks.openEditor = [&](std::function<void()>, std::string& err)
+            hooks.openEditor = [&](const std::function<void()>&, std::string& err)
             {
                 if (failStage == 3)
                 {
@@ -664,7 +710,7 @@ namespace
                 }
                 return true;
             };
-            hooks.startTimer = [](std::function<void()>) {};
+            hooks.startTimer = [](const std::function<void()>&) {};
             hooks.cancelTimer = [] {};
             hooks.runLoop = [&] { runLoopCalled = true; };
             hooks.quitLoop = [] {};
@@ -672,12 +718,34 @@ namespace
             hooks.stopStream = [] { return true; };
             hooks.closeStream = [&]
             {
-                ++closeStreamCalls;
+                if (streamAcquired)
+                {
+                    ++closeStreamCalls;
+                    streamAcquired = false;
+                }
                 return true;
             };
-            hooks.destroyCallbackState = [&] { ++destroyStateCalls; };
-            hooks.destroyPlugin = [&] { ++destroyPluginCalls; };
-            hooks.terminateAudioBackend = [&] { ++terminateAudioCalls; };
+            hooks.destroyCallbackState = [&]
+            {
+                if (streamAcquired || closeStreamCalls > 0)
+                    ++destroyStateCalls;
+            };
+            hooks.destroyPlugin = [&]
+            {
+                if (pluginAcquired)
+                {
+                    ++destroyPluginCalls;
+                    pluginAcquired = false;
+                }
+            };
+            hooks.terminateAudioBackend = [&]
+            {
+                if (audioAcquired)
+                {
+                    ++terminateAudioCalls;
+                    audioAcquired = false;
+                }
+            };
             hooks.uninitOle = [&] { ++uninitOleCalls; };
 
             AsioSessionController controller(std::move(hooks));
@@ -709,7 +777,7 @@ namespace
         hooks.initAudioBackend = [](std::string&) { return true; };
         hooks.openStream = [](std::string&) { return true; };
         hooks.loadPlugin = [](std::string&) { return true; };
-        hooks.openEditor = [&](std::function<void()> onClosed, std::string&)
+        hooks.openEditor = [&](const std::function<void()>& onClosed, std::string&)
         {
             // Simulate editor closed before EventLoop::run() starts.
             onClosed();
@@ -768,7 +836,7 @@ namespace
             return true;
         };
         hooks.startStream = [](std::string&) { return true; };
-        hooks.startTimer = [](std::function<void()>) {};
+        hooks.startTimer = [](const std::function<void()>&) {};
         hooks.cancelTimer = [] {};
         hooks.runLoop = [&]
         {
@@ -829,7 +897,7 @@ namespace
         hooks.initAudioBackend = [](std::string&) { return true; };
         hooks.openStream = [](std::string&) { return true; };
         hooks.loadPlugin = [](std::string&) { return true; };
-        hooks.openEditor = [](std::function<void()>, std::string&) { return true; };
+        hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
         hooks.startStream = [&](std::string&)
         {
             callbackThread = std::thread(
@@ -846,7 +914,7 @@ namespace
             callbackEntered.wait(false, std::memory_order_seq_cst);
             return true;
         };
-        hooks.startTimer = [](std::function<void()>) {};
+        hooks.startTimer = [](const std::function<void()>&) {};
         hooks.cancelTimer = [&] { timerCancelled = true; };
         hooks.invalidateQueuedWork = [&] { queuedInvalidated = true; };
         hooks.runLoop = [] {};
@@ -895,7 +963,7 @@ namespace
             hooks.initAudioBackend = [](std::string&) { return true; };
             hooks.openStream = [](std::string&) { return true; };
             hooks.loadPlugin = [](std::string&) { return true; };
-            hooks.openEditor = [](std::function<void()>, std::string&) { return true; };
+            hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
             hooks.startStream = [](std::string&) { return true; };
             hooks.startTimer = [&](std::function<void()> onTick) { tick = std::move(onTick); };
             hooks.cancelTimer = [] {};
@@ -940,7 +1008,7 @@ namespace
             hooks.initAudioBackend = [](std::string&) { return true; };
             hooks.openStream = [](std::string&) { return true; };
             hooks.loadPlugin = [](std::string&) { return true; };
-            hooks.openEditor = [](std::function<void()>, std::string&) { return true; };
+            hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
             hooks.startStream = [](std::string&) { return true; };
             hooks.startTimer = [&](std::function<void()> onTick) { tick = std::move(onTick); };
             hooks.cancelTimer = [] {};
@@ -972,20 +1040,343 @@ namespace
             CHECK(result.callbackFailed);
         }
     }
+
+    void testLifetimeStopTimeoutPreservesResources()
+    {
+        AsioCallbackGate gate;
+        AsioStats stats;
+        std::atomic<bool> callbackEntered { false };
+        std::atomic<bool> allowCallbackExit { false };
+        std::atomic<bool> stateDestroyed { false };
+        std::atomic<bool> pluginDestroyed { false };
+        int stopCalls = 0;
+        int closeCalls = 0;
+        int terminateCalls = 0;
+        int uninitOleCalls = 0;
+        std::thread callbackThread;
+
+        AsioSessionHooks hooks;
+        hooks.gate = &gate;
+        hooks.stats = &stats;
+        hooks.initAudioBackend = [](std::string&) { return true; };
+        hooks.openStream = [](std::string&) { return true; };
+        hooks.loadPlugin = [](std::string&) { return true; };
+        hooks.openEditor = [](const std::function<void()>&, std::string&) { return true; };
+        hooks.startStream = [&](std::string&)
+        {
+            callbackThread = std::thread(
+                [&]
+                {
+                    const AsioCallbackGate::Scope scope(gate);
+                    callbackEntered.store(true, std::memory_order_seq_cst);
+                    callbackEntered.notify_all();
+                    allowCallbackExit.wait(false, std::memory_order_seq_cst);
+                    CHECK(! stateDestroyed.load(std::memory_order_seq_cst));
+                    CHECK(! pluginDestroyed.load(std::memory_order_seq_cst));
+                });
+            callbackEntered.wait(false, std::memory_order_seq_cst);
+            return true;
+        };
+        hooks.startTimer = [](const std::function<void()>&) {};
+        hooks.cancelTimer = [] {};
+        hooks.invalidateQueuedWork = [] {};
+        hooks.runLoop = [] {};
+        hooks.quitLoop = [] {};
+        hooks.closeEditor = [] {};
+        hooks.stopStream = [&]
+        {
+            ++stopCalls;
+            // Simulates Pa_StopStream returning paTimedOut while callback is still in-flight.
+            return false;
+        };
+        hooks.closeStream = [&]
+        {
+            ++closeCalls;
+            return true;
+        };
+        hooks.destroyCallbackState = [&] { stateDestroyed.store(true, std::memory_order_seq_cst); };
+        hooks.destroyPlugin = [&] { pluginDestroyed.store(true, std::memory_order_seq_cst); };
+        hooks.terminateAudioBackend = [&] { ++terminateCalls; };
+        hooks.uninitOle = [&] { ++uninitOleCalls; };
+
+        AsioSessionController controller(std::move(hooks));
+        const AsioSessionResult result = controller.run();
+
+        CHECK(result.exitCode != 0);
+        CHECK(result.preservedCallbackResources);
+        CHECK(stopCalls == 1);
+        CHECK(closeCalls == 0);
+        CHECK(! stateDestroyed.load());
+        CHECK(! pluginDestroyed.load());
+        CHECK(terminateCalls == 0);
+        CHECK(uninitOleCalls == 0);
+
+        allowCallbackExit.store(true, std::memory_order_seq_cst);
+        allowCallbackExit.notify_all();
+        if (callbackThread.joinable())
+            callbackThread.join();
+    }
+
+    void testLifetimePartialStartupCleanup()
+    {
+        // Case A: initAudioBackend acquires PortAudio then fails on driver selection/rate query.
+        {
+            bool paInitialized = false;
+            std::vector<std::string> order;
+            AsioSessionHooks hooks;
+            hooks.initAudioBackend = [&](std::string& err)
+            {
+                paInitialized = true;
+                err = "selection failed after Pa_Initialize";
+                return false;
+            };
+            hooks.terminateAudioBackend = [&]
+            {
+                if (paInitialized)
+                {
+                    order.emplace_back("terminateAudioBackend");
+                    paInitialized = false;
+                }
+            };
+            hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
+
+            AsioSessionController controller(std::move(hooks));
+            const AsioSessionResult result = controller.run();
+            CHECK(result.exitCode != 0);
+            CHECK(! paInitialized);
+            const std::vector<std::string> expected { "terminateAudioBackend", "uninitOle" };
+            CHECK(order == expected);
+        }
+
+        // Case B: openStream opens PortAudio stream then fails on reported rate verification.
+        {
+            bool paInitialized = false;
+            bool streamOpen = false;
+            bool stateAlive = true;
+            std::vector<std::string> order;
+            AsioSessionHooks hooks;
+            hooks.initAudioBackend = [&](std::string&)
+            {
+                paInitialized = true;
+                return true;
+            };
+            hooks.openStream = [&](std::string& err)
+            {
+                streamOpen = true;
+                err = "reported stream rate mismatch";
+                return false;
+            };
+            hooks.closeStream = [&]
+            {
+                if (streamOpen)
+                {
+                    order.emplace_back("closeStream");
+                    streamOpen = false;
+                }
+                return true;
+            };
+            hooks.destroyCallbackState = [&]
+            {
+                if (stateAlive)
+                {
+                    order.emplace_back("destroyCallbackState");
+                    stateAlive = false;
+                }
+            };
+            hooks.terminateAudioBackend = [&]
+            {
+                if (paInitialized)
+                {
+                    order.emplace_back("terminateAudioBackend");
+                    paInitialized = false;
+                }
+            };
+            hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
+
+            AsioSessionController controller(std::move(hooks));
+            const AsioSessionResult result = controller.run();
+            CHECK(result.exitCode != 0);
+            CHECK(! streamOpen);
+            CHECK(! stateAlive);
+            CHECK(! paInitialized);
+            const std::vector<std::string> expected { "closeStream", "destroyCallbackState", "terminateAudioBackend",
+                                                      "uninitOle" };
+            CHECK(order == expected);
+        }
+
+        // Case C: loadPlugin loads VST3 plugin then fails on mono-to-stereo layout check.
+        // Plugin MUST be destroyed before uninitOle.
+        {
+            bool paInitialized = false;
+            bool streamOpen = false;
+            bool stateAlive = true;
+            bool pluginAlive = false;
+            std::vector<std::string> order;
+            AsioSessionHooks hooks;
+            hooks.initAudioBackend = [&](std::string&)
+            {
+                paInitialized = true;
+                return true;
+            };
+            hooks.openStream = [&](std::string&)
+            {
+                streamOpen = true;
+                return true;
+            };
+            hooks.loadPlugin = [&](std::string& err)
+            {
+                pluginAlive = true;
+                err = "unsupported channel layout";
+                return false;
+            };
+            hooks.closeStream = [&]
+            {
+                if (streamOpen)
+                {
+                    order.emplace_back("closeStream");
+                    streamOpen = false;
+                }
+                return true;
+            };
+            hooks.destroyCallbackState = [&]
+            {
+                if (stateAlive)
+                {
+                    order.emplace_back("destroyCallbackState");
+                    stateAlive = false;
+                }
+            };
+            hooks.destroyPlugin = [&]
+            {
+                if (pluginAlive)
+                {
+                    order.emplace_back("destroyPlugin");
+                    pluginAlive = false;
+                }
+            };
+            hooks.terminateAudioBackend = [&]
+            {
+                if (paInitialized)
+                {
+                    order.emplace_back("terminateAudioBackend");
+                    paInitialized = false;
+                }
+            };
+            hooks.uninitOle = [&] { order.emplace_back("uninitOle"); };
+
+            AsioSessionController controller(std::move(hooks));
+            const AsioSessionResult result = controller.run();
+            CHECK(result.exitCode != 0);
+            CHECK(! pluginAlive);
+            CHECK(! streamOpen);
+            CHECK(! paInitialized);
+            const std::vector<std::string> expected { "closeStream", "destroyCallbackState", "destroyPlugin",
+                                                      "terminateAudioBackend", "uninitOle" };
+            CHECK(order == expected);
+        }
+    }
+
+    void testGateDecrementIsFinalAccess()
+    {
+        for (int iter = 0; iter < 200; ++iter)
+        {
+            auto gate = std::make_unique<AsioCallbackGate>();
+            std::atomic<bool> entered { false };
+            std::atomic<bool> release { false };
+            std::thread worker(
+                [&]
+                {
+                    const AsioCallbackGate::Scope scope(*gate);
+                    entered.store(true, std::memory_order_release);
+                    entered.notify_one();
+                    release.wait(false, std::memory_order_acquire);
+                });
+            entered.wait(false, std::memory_order_acquire);
+            gate->beginShutdown();
+            release.store(true, std::memory_order_release);
+            release.notify_one();
+            gate->waitForCallbacksToFinish();
+            // Destroy gate immediately once activeCount reaches 0.
+            gate.reset();
+            worker.join();
+        }
+    }
+#if defined(SOUNDOR_PATCHED_PA_ASIO_FILE) && defined(SOUNDOR_UPSTREAM_PA_ASIO_FILE)
+    void testPortAudioBackendAdaptation()
+    {
+        auto readAll = [](const char* path) -> std::string
+        {
+            std::ifstream stream(path);
+            if (! stream)
+                return {};
+            std::ostringstream buffer;
+            buffer << stream.rdbuf();
+            return buffer.str();
+        };
+
+        const std::string patched = readAll(SOUNDOR_PATCHED_PA_ASIO_FILE);
+        const std::string upstream = readAll(SOUNDOR_UPSTREAM_PA_ASIO_FILE);
+        CHECK(! patched.empty());
+        CHECK(! upstream.empty());
+
+        // F4: generated private pa_asio.cpp must never call ASIOSetSampleRate()
+        // and must reject any current-rate mismatch with paInvalidSampleRate.
+        CHECK(patched.find("ASIOSetSampleRate(") == std::string::npos);
+        CHECK(patched.find("if (oldRate != sampleRate){\n        result = paInvalidSampleRate;") != std::string::npos);
+
+        // F2: EnsureCallbackHasCompleted must propagate paTimedOut on both
+        // StopStream and AbortStream without silently succeeding.
+        CHECK(patched.find("static PaError EnsureCallbackHasCompleted( PaAsioStream *stream )") != std::string::npos);
+        CHECK(patched.find("return stream->reenterCount == -1 ? paNoError : paTimedOut;") != std::string::npos);
+        const std::string propagatedCall = "PaError callbackResult = EnsureCallbackHasCompleted( stream );";
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = patched.find(propagatedCall, pos)) != std::string::npos)
+        {
+            ++count;
+            pos += propagatedCall.size();
+        }
+        CHECK(count == 2);
+        CHECK(patched.find("        EnsureCallbackHasCompleted( stream );") == std::string::npos);
+
+        // Upstream source tree must remain unmodified (safe for external source overrides).
+        CHECK(upstream.find("ASIOSetSampleRate(") != std::string::npos);
+        CHECK(upstream.find("static void EnsureCallbackHasCompleted( PaAsioStream *stream )") != std::string::npos);
+    }
+#endif
 } // namespace
 
 int main()
 {
-    testParseAsio();
-    testSelectDevice();
-    testRender();
-    testLifetimeActiveCallbackThroughStop();
-    testLifetimeStartupFailures();
-    testLifetimeEditorCloseBeforeLoop();
-    testLifetimeRepeatedClose();
-    testLifetimeCloseFailurePreservesResources();
-    testLifetimeWatchdogTimeoutAndFatalCallback();
-    if (failures == 0)
-        std::printf("soundor_vst3_host_asio_test: all checks passed\n");
-    return failures == 0 ? 0 : 1;
+    try
+    {
+        testParseAsio();
+        testSelectDevice();
+        testRender();
+        testLifetimeActiveCallbackThroughStop();
+        testLifetimeStartupFailures();
+        testLifetimeEditorCloseBeforeLoop();
+        testLifetimeRepeatedClose();
+        testLifetimeCloseFailurePreservesResources();
+        testLifetimeWatchdogTimeoutAndFatalCallback();
+        testLifetimeStopTimeoutPreservesResources();
+        testLifetimePartialStartupCleanup();
+        testGateDecrementIsFinalAccess();
+#if defined(SOUNDOR_PATCHED_PA_ASIO_FILE) && defined(SOUNDOR_UPSTREAM_PA_ASIO_FILE)
+        testPortAudioBackendAdaptation();
+#endif
+        if (failures == 0)
+            std::printf("soundor_vst3_host_asio_test: all checks passed\n");
+        return failures == 0 ? 0 : 1;
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr, "soundor_vst3_host_asio_test: uncaught exception: %s\n", error.what());
+        return 1;
+    }
+    catch (...)
+    {
+        std::fprintf(stderr, "soundor_vst3_host_asio_test: uncaught unknown exception\n");
+        return 1;
+    }
 }
