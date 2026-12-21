@@ -3,8 +3,19 @@
 
 #include <cstdio>
 
+#if defined(__APPLE__)
+bool testMacHostPointer();
+#endif
+
 int main()
 {
+#if defined(__APPLE__)
+    if (! testMacHostPointer())
+    {
+        std::fprintf(stderr, "AppKit host input routing failed\n");
+        return 1;
+    }
+#endif
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();
     io.IniFilename = nullptr;

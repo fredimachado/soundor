@@ -155,6 +155,9 @@ set(soundor_interface_sources
   native/src/LiveAudio.cpp
   native/src/Settings.cpp
   "${SOUNDOR_VST3_HOST_FONTS_SOURCE}")
+if(APPLE)
+  list(APPEND soundor_interface_sources native/src/MacHostPointer.mm)
+endif()
 add_executable(soundor-vst3-host
   ${soundor_interface_sources}
   native/src/Bundle.cpp

@@ -253,6 +253,8 @@ namespace soundor::vst3host
         fitWindow();
         applyRefreshRate();
 #if defined(__APPLE__)
+        if (model_.live)
+            pointer_ = std::make_unique<MacHostPointer>(area_->handle(), io, [this] { invalidate(3); });
         // SDL reads Cocoa's events itself (its keyboard handling depends on
         // it), and sends every event on to the application, the editor's
         // included.
@@ -272,6 +274,7 @@ namespace soundor::vst3host
         closing_ = true;
         *alive_ = false;
 #if defined(__APPLE__)
+        pointer_.reset();
         loop_.setWaiter(nullptr);
 #endif
         if (timer_ != 0)
@@ -789,6 +792,15 @@ namespace soundor::vst3host
             default:
                 break;
         }
+#if defined(__APPLE__)
+        // AppKit already queued these events with their own coordinates.
+        // Keep SDL keyboard, focus, window and secondary button handling.
+        if (pointer_ && pointer_->installed()
+            && (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_WHEEL
+                || ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)
+                    && event.button.button == SDL_BUTTON_LEFT)))
+            return;
+#endif
         ImGui_ImplSDL3_ProcessEvent(&event);
         // Input moves hover and focus: a few frames let ImGui settle.
         invalidate(3);

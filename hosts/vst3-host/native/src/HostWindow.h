@@ -31,6 +31,9 @@
 #include "EditorArea.h"
 #include "EditorWindow.h"
 #include "HostInterface.h"
+#if defined(__APPLE__)
+    #include "MacHostPointer.h"
+#endif
 
 #include <array>
 #include <chrono>
@@ -121,6 +124,9 @@ namespace soundor::vst3host
         SDL_Renderer* renderer_ = nullptr;
         ImGuiContext* context_ = nullptr;
         std::unique_ptr<EditorArea> area_;
+#if defined(__APPLE__)
+        std::unique_ptr<MacHostPointer> pointer_;
+#endif
         std::unique_ptr<HostInterface> interface_;
         EventLoop::Id timer_ = 0;
 
