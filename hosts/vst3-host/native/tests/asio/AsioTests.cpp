@@ -3,6 +3,7 @@
 #include "AsioCore.h"
 #include "AsioPublication.h"
 #include "Json.h"
+#include "SessionStorage.h"
 
 #include <array>
 #include <atomic>
@@ -481,6 +482,122 @@ namespace
         throw std::runtime_error("exhausted private temp directory collision retries");
     }
 
+    struct ExamplePlugin
+    {
+        std::vector<uint8_t> bytes { 1, 0, 42, 255, 9 };
+        size_t split = 3;
+        bool reject = false;
+        int restores = 0;
+        int fresh = 0;
+
+        std::vector<uint8_t> getState(size_t& componentSize) const
+        {
+            componentSize = split;
+            return bytes;
+        }
+
+        void setState(const uint8_t* component, size_t componentSize, const uint8_t* controller, size_t controllerSize)
+        {
+            ++restores;
+            bytes.assign(component, component + componentSize);
+            split = componentSize;
+            if (reject)
+                throw std::runtime_error("incompatible plugin state");
+            bytes.insert(bytes.end(), controller, controller + controllerSize);
+        }
+
+        void recreate()
+        {
+            ++fresh;
+            bytes = { 0 };
+            split = 1;
+        }
+    };
+
+    void testPluginSession(const std::filesystem::path& root)
+    {
+        const std::string firstId = "11223344556677889900AABBCCDDEEFF";
+        const std::string otherId = "11223344556677889900AABBCCDDEE00";
+        CHECK(throws<std::invalid_argument>([&] { PluginSession invalid(root, "../not-a-class"); }));
+        CHECK(throws<std::invalid_argument>([&] { PluginSession invalid({}, firstId); }));
+
+        ExamplePlugin original;
+        PluginSession first(root, firstId);
+        CHECK(first.restore(original).empty());
+        CHECK(original.restores == 0);
+        first.save(original);
+        const auto file = root / (firstId + ".v1");
+        CHECK(std::filesystem::is_regular_file(file));
+
+        ExamplePlugin next;
+        next.bytes.clear();
+        PluginSession second(root, firstId);
+        CHECK(second.restore(next).empty());
+        CHECK(next.bytes == original.bytes && next.split == original.split && next.restores == 1);
+        // A controller with no separate state must also round-trip.
+        next.bytes = { 0, 4, 0 };
+        next.split = next.bytes.size();
+        second.save(next);
+        ExamplePlugin reopened;
+        PluginSession third(root, firstId);
+        CHECK(third.restore(reopened).empty());
+        CHECK(reopened.bytes == next.bytes && reopened.split == next.split);
+
+        ExamplePlugin other;
+        PluginSession independent(root, otherId);
+        CHECK(independent.restore(other).empty() && other.restores == 0);
+        independent.save(other);
+        std::filesystem::copy_file(file, root / (otherId + ".v1"), std::filesystem::copy_options::overwrite_existing);
+        CHECK(! independent.restore(other).empty() && other.restores == 0);
+
+        ExamplePlugin broken;
+        broken.bytes.clear();
+        broken.split = 0;
+        CHECK(throws<std::runtime_error>([&] { third.save(broken); }));
+        broken.bytes = { 1, 2 };
+        broken.split = 4;
+        CHECK(throws<std::runtime_error>([&] { third.save(broken); }));
+        CHECK(third.restore(reopened).empty() && reopened.bytes == next.bytes);
+
+        // The component may already have been mutated when the controller rejects the state.
+        ExamplePlugin incompatible;
+        incompatible.reject = true;
+        PluginSession rejected(root, firstId);
+        CHECK(! rejected.restore(incompatible).empty());
+        CHECK(incompatible.fresh == 1 && incompatible.bytes == std::vector<uint8_t> { 0 });
+        rejected.save(incompatible);
+        const auto backup = root / (firstId + ".v1.rejected");
+        CHECK(std::filesystem::exists(backup));
+        const auto recovered = root / "recovered";
+        std::filesystem::create_directory(recovered);
+        std::filesystem::copy_file(backup, recovered / file.filename());
+        ExamplePlugin previous;
+        PluginSession recovery(recovered, firstId);
+        CHECK(recovery.restore(previous).empty() && previous.bytes == next.bytes);
+        CHECK(third.restore(reopened).empty() && reopened.bytes == incompatible.bytes);
+
+        // A damaged payload, a truncated header and an oversized file never reach the plugin.
+        const int restores = reopened.restores;
+        {
+            std::ifstream input(file, std::ios::binary);
+            std::ostringstream contents;
+            contents << input.rdbuf();
+            auto damaged = contents.str();
+            input.close();
+            damaged.at(damaged.size() - 1) = 'x';
+            writeFileAtomically(file, damaged);
+        }
+        CHECK(! third.restore(reopened).empty());
+        std::filesystem::resize_file(file, 2);
+        CHECK(! third.restore(reopened).empty());
+        const uintmax_t oversized = uintmax_t { 17 } * 1024 * 1024;
+        std::filesystem::resize_file(file, oversized);
+        CHECK(! third.restore(reopened).empty());
+        CHECK(throws<std::runtime_error>([&] { third.save(reopened); }));
+        CHECK(std::filesystem::file_size(file) == oversized);
+        CHECK(reopened.restores == restores);
+    }
+
     void testSettingsFile()
     {
         const auto root = createPrivateTempDir();
@@ -502,6 +619,7 @@ namespace
             }
         } cleanup { .dir = root };
 
+        testPluginSession(root / "sessions");
         const auto file = root / "Centish" / "asio-v1.json";
 
         // Missing file returns Missing
@@ -1443,6 +1561,43 @@ namespace
             return hooks;
         }
     };
+
+    void testSessionShutdown()
+    {
+        const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        for (int scenario = 0; scenario < 4; ++scenario)
+        {
+            FakeAsioEnv env;
+            int saves = 0;
+            auto hooks = env.makeHooks(true);
+            hooks.savePluginState = [&]
+            {
+                ++saves;
+                CHECK(! env.streamOpen && ! env.state && env.pluginLoaded);
+            };
+            AsioSessionController controller(std::move(hooks));
+            controller.apply(initial);
+            if (scenario != 0)
+            {
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+                controller.tick();
+                auto switched = initial;
+                switched.frames = 64;
+                controller.apply(switched);
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+                controller.tick();
+            }
+            CHECK(saves == 0);
+            env.failClose = scenario == 2;
+            if (scenario == 3)
+                controller.failAndClose("fatal error");
+            else
+                controller.requestClose();
+            controller.shutdown();
+            controller.shutdown();
+            CHECK(saves == (scenario == 1 ? 1 : 0));
+        }
+    }
 
     void testRestart()
     {
@@ -3068,6 +3223,7 @@ int main()
         testOutputSelectors();
         testSettingsFile();
         testRender();
+        testSessionShutdown();
         testRestart();
         testRecovery();
         testCommit();

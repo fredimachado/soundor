@@ -1,6 +1,7 @@
 #include "AsioCore.h"
 
 #include "Json.h"
+#include "SessionStorage.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,21 +12,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-
-#if defined(_WIN32)
-    #ifndef NOMINMAX
-        #define NOMINMAX
-    #endif
-    #ifndef WIN32_LEAN_AND_MEAN
-        #define WIN32_LEAN_AND_MEAN
-    #endif
-    #include <windows.h>
-#else
-    #include <fcntl.h>
-    #include <unistd.h>
-
-    #include <cerrno>
-#endif
 
 namespace soundor::vst3host
 {
@@ -391,143 +377,7 @@ namespace soundor::vst3host
         if (payload.size() > maxSettingsBytes)
             throw std::runtime_error("serialized settings exceed 16 KiB limit");
 
-        const auto parent = path.parent_path();
-        if (! parent.empty())
-        {
-            std::error_code ec;
-            std::filesystem::create_directories(parent, ec);
-            if (ec)
-                throw std::runtime_error("could not create settings directory: " + ec.message());
-        }
-
-        static std::atomic<uint64_t> tempCounter { 0 };
-#if defined(_WIN32)
-        const DWORD pid = GetCurrentProcessId();
-        HANDLE handle = INVALID_HANDLE_VALUE;
-        std::filesystem::path tempPath;
-        for (int attempt = 0; attempt < 64; ++attempt)
-        {
-            const uint64_t seq = tempCounter.fetch_add(1, std::memory_order_relaxed);
-            tempPath =
-                parent / (path.filename().wstring() + L".tmp." + std::to_wstring(pid) + L"." + std::to_wstring(seq));
-            handle =
-                CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (handle != INVALID_HANDLE_VALUE)
-                break;
-            if (GetLastError() != ERROR_FILE_EXISTS)
-                throw std::runtime_error("could not create temporary settings file (Win32 error "
-                                         + std::to_string(GetLastError()) + ')');
-        }
-        if (handle == INVALID_HANDLE_VALUE)
-            throw std::runtime_error("could not allocate a unique temporary settings file");
-
-        struct TempFileGuard
-        {
-            HANDLE fileHandle = INVALID_HANDLE_VALUE;
-            std::filesystem::path filePath;
-            bool committed = false;
-
-            void close() noexcept
-            {
-                if (fileHandle != INVALID_HANDLE_VALUE)
-                {
-                    CloseHandle(fileHandle);
-                    fileHandle = INVALID_HANDLE_VALUE;
-                }
-            }
-
-            ~TempFileGuard() noexcept
-            {
-                close();
-                if (! committed && ! filePath.empty())
-                    DeleteFileW(filePath.c_str());
-            }
-        } guard { .fileHandle = handle, .filePath = tempPath, .committed = false };
-
-        size_t totalWritten = 0;
-        while (totalWritten < payload.size())
-        {
-            DWORD chunkWritten = 0;
-            const auto remaining = static_cast<DWORD>(payload.size() - totalWritten);
-            if (WriteFile(guard.fileHandle, payload.data() + totalWritten, remaining, &chunkWritten, nullptr) == 0
-                || chunkWritten == 0)
-            {
-                throw std::runtime_error("failed writing temporary settings file (Win32 error "
-                                         + std::to_string(GetLastError()) + ')');
-            }
-            totalWritten += chunkWritten;
-        }
-        if (FlushFileBuffers(guard.fileHandle) == 0)
-            throw std::runtime_error("failed flushing temporary settings file (Win32 error "
-                                     + std::to_string(GetLastError()) + ')');
-        guard.close();
-
-        if (MoveFileExW(guard.filePath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0)
-            throw std::runtime_error("failed replacing settings file (Win32 error " + std::to_string(GetLastError())
-                                     + ')');
-        guard.committed = true;
-#else
-        const auto pid = static_cast<long long>(getpid());
-        int fd = -1;
-        std::filesystem::path tempPath;
-        for (int attempt = 0; attempt < 64; ++attempt)
-        {
-            const uint64_t seq = tempCounter.fetch_add(1, std::memory_order_relaxed);
-            tempPath = parent / (path.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
-            fd = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-            if (fd >= 0)
-                break;
-            if (errno != EEXIST)
-                throw std::runtime_error("could not create temporary settings file");
-        }
-        if (fd < 0)
-            throw std::runtime_error("could not allocate a unique temporary settings file");
-
-        struct PosixTempGuard
-        {
-            int fileFd = -1;
-            std::filesystem::path filePath;
-            bool committed = false;
-
-            void close() noexcept
-            {
-                if (fileFd >= 0)
-                {
-                    ::close(fileFd);
-                    fileFd = -1;
-                }
-            }
-
-            ~PosixTempGuard() noexcept
-            {
-                close();
-                if (! committed && ! filePath.empty())
-                    ::unlink(filePath.c_str());
-            }
-        } guard { .fileFd = fd, .filePath = tempPath, .committed = false };
-
-        size_t totalWritten = 0;
-        while (totalWritten < payload.size())
-        {
-            const ssize_t n = ::write(guard.fileFd, payload.data() + totalWritten, payload.size() - totalWritten);
-            if (n <= 0)
-            {
-                if (n < 0 && errno == EINTR)
-                    continue;
-                throw std::runtime_error("failed writing temporary settings file");
-            }
-            totalWritten += static_cast<size_t>(n);
-        }
-        if (::fsync(guard.fileFd) != 0)
-            throw std::runtime_error("failed flushing temporary settings file");
-        guard.close();
-
-        std::error_code ec;
-        std::filesystem::rename(guard.filePath, path, ec);
-        if (ec)
-            throw std::runtime_error("failed replacing settings file: " + ec.message());
-        guard.committed = true;
-#endif
+        writeFileAtomically(path, payload);
     }
 
     AudioSettings resolve(const Restore& request, const Saved& saved)
@@ -544,7 +394,7 @@ namespace soundor::vst3host
         return result;
     }
 
-    std::filesystem::path defaultAsioSettingsPath()
+    std::filesystem::path localSoundorDirectory()
     {
 #if defined(_WIN32)
         wchar_t* localAppData = nullptr;
@@ -557,10 +407,16 @@ namespace soundor::vst3host
         }
         const std::filesystem::path base(localAppData);
         std::free(localAppData);
-        return base / L"Soundor" / L"Centish" / L"asio-v1.json";
+        return base / L"Soundor";
 #else
         return {};
 #endif
+    }
+
+    std::filesystem::path defaultAsioSettingsPath()
+    {
+        const auto base = localSoundorDirectory();
+        return base.empty() ? base : base / "Centish" / "asio-v1.json";
     }
 
     bool extractPlanarStereo(std::span<const uint8_t> outputBytes, size_t frames, std::span<float> outLeft,
@@ -1245,6 +1101,7 @@ namespace soundor::vst3host
                 active_->lastProcessedBlocks = processed;
                 active_->lastProgressAtMs = now;
                 playback_ = Playing { .current = candidate };
+                hasPlayed_ = true;
                 if (shouldSave && hooks_.save)
                 {
                     std::string saveError;
@@ -1357,6 +1214,9 @@ namespace soundor::vst3host
         if (! teardownActiveAttempt(false))
             return;
 
+        // Only a confirmed session with fully drained callbacks owns a final snapshot.
+        if (hasPlayed_ && result_.exitCode == 0 && hooks_.savePluginState)
+            hooks_.savePluginState();
         if (hooks_.closeEditor)
             hooks_.closeEditor();
         if (hooks_.destroyPlugin)

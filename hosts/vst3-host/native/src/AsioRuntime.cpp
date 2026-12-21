@@ -5,6 +5,7 @@
 #include "EditorWindow.h"
 #include "EventLoop.h"
 #include "Plugin.h"
+#include "SessionStorage.h"
 
 // Order-sensitive Windows/COM and ASIO SDK headers: <windows.h>/<ole2.h>
 // define `interface` before iasiodrv.h, and asiosys.h defines IEEE754_64FLOAT
@@ -312,6 +313,7 @@ namespace soundor::vst3host
             std::filesystem::path settingsPath;
             std::unique_ptr<EventLoop> loop;
             std::unique_ptr<Plugin> plugin;
+            std::optional<PluginSession> session;
             std::unique_ptr<AsioCallbackState> state;
             std::unique_ptr<AsioSessionController> controller;
             std::atomic<bool> queuedAlive { true };
@@ -504,8 +506,9 @@ namespace soundor::vst3host
                     return true;
                 };
 
-                hooks.preparePlugin = [this](const StreamReport& report, const AudioSettings& settings,
-                                             AsioAttempt& attempt, std::string& error)
+                hooks.preparePlugin = [this, persistConfirmed](const StreamReport& report,
+                                                               const AudioSettings& settings, AsioAttempt& attempt,
+                                                               std::string& error)
                 {
                     try
                     {
@@ -541,7 +544,8 @@ namespace soundor::vst3host
                         bool unrecoverable = false;
                         const bool ready = pluginLifecycle.prepare(
                             report.rate, blockSize,
-                            [this, &makeSetup](double sampleRate, int32 block, std::string& loadError) -> bool
+                            [this, &makeSetup, persistConfirmed](double sampleRate, int32 block,
+                                                                 std::string& loadError) -> bool
                             {
                                 PluginCallbacks callbacks;
                                 callbacks.emit = [this](const std::string& event, const Json& /*params*/)
@@ -564,6 +568,19 @@ namespace soundor::vst3host
 
                                 plugin = std::make_unique<Plugin>(*loop, true, std::move(callbacks));
                                 plugin->load(bundlePath, "", "", makeSetup(sampleRate, block));
+                                if (persistConfirmed)
+                                {
+                                    const auto base = localSoundorDirectory();
+                                    if (! base.empty())
+                                    {
+                                        session.emplace(base / "vst3-host" / "sessions", plugin->classId());
+                                        const auto warning = session->restore(*plugin);
+                                        if (! warning.empty())
+                                            std::fprintf(stderr,
+                                                         "soundor-vst3-host: starting with plugin defaults: %s\n",
+                                                         warning.c_str());
+                                    }
+                                }
                                 if (! plugin->active() || plugin->mainInputChannels() != 1
                                     || plugin->mainOutputChannels() != 2)
                                 {
@@ -857,6 +874,24 @@ namespace soundor::vst3host
                     {
                         loop->removeTimer(watchdogTimerId);
                         watchdogTimerId = 0;
+                    }
+                };
+
+                hooks.savePluginState = [this]
+                {
+                    if (! session || ! plugin || ! pluginLifecycle.setupValid)
+                        return;
+                    try
+                    {
+                        session->save(*plugin);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        std::fprintf(stderr, "soundor-vst3-host: could not save plugin session: %s\n", ex.what());
+                    }
+                    catch (...)
+                    {
+                        std::fprintf(stderr, "soundor-vst3-host: plugin threw while saving session\n");
                     }
                 };
 

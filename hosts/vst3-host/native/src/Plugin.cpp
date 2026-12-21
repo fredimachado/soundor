@@ -650,13 +650,18 @@ namespace soundor::vst3host
         return buses;
     }
 
+    std::string Plugin::classId() const
+    {
+        return classIdString(class_.ID());
+    }
+
     Json Plugin::info() const
     {
         requireLoaded();
         Json result = Json::object();
         result.set("path", path_);
         result.set("name", class_.name());
-        result.set("classId", classIdString(class_.ID()));
+        result.set("classId", classId());
         result.set("vendor", class_.vendor());
         result.set("version", class_.version());
         result.set("sdkVersion", class_.sdkVersion());

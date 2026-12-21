@@ -189,6 +189,7 @@ namespace soundor::vst3host
             it, and plays silence when it is taken. */
         std::recursive_mutex& processing() { return processing_; }
         [[nodiscard]] bool active() const { return active_; }
+        [[nodiscard]] std::string classId() const;
         [[nodiscard]] std::string name() const { return class_.name(); }
         [[nodiscard]] std::string vendor() const { return class_.vendor(); }
         [[nodiscard]] std::string version() const { return class_.version(); }

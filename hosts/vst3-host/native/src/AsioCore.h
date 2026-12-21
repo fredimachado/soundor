@@ -73,6 +73,7 @@ namespace soundor::vst3host
     Saved readSettings(const std::filesystem::path& path);
     void saveSettings(const std::filesystem::path& path, const AudioSettings& settings);
     AudioSettings resolve(const Restore& request, const Saved& saved);
+    std::filesystem::path localSoundorDirectory();
     std::filesystem::path defaultAsioSettingsPath();
 
     struct AsioDeviceDescriptor
@@ -422,6 +423,7 @@ namespace soundor::vst3host
         std::function<void()> onSaveError;
         std::function<void()> onFatalShutdown;
         std::function<void()> cancelTimer;
+        std::function<void()> savePluginState;
         std::function<void()> closeEditor;
         std::function<void()> destroyPlugin;
         std::function<void()> terminateAudioBackend;
@@ -574,6 +576,7 @@ namespace soundor::vst3host
         bool inPanel_ = false;
         bool panelInvalidated_ = false;
         bool panelFatal_ = false;
+        bool hasPlayed_ = false;
         bool savePending_ = false;
         bool fromInvalidation_ = false;
         bool exitLatched_ = false;

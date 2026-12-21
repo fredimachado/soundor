@@ -15,6 +15,7 @@ add_test(NAME soundor_vst3_host_selftest COMMAND soundor_vst3_host_selftest)
 add_executable(soundor_vst3_host_asio_test
   asio/AsioTests.cpp
   ../src/AsioCore.cpp
+  ../src/SessionStorage.cpp
   ../src/Json.cpp)
 target_include_directories(soundor_vst3_host_asio_test PRIVATE ../src)
 target_link_libraries(soundor_vst3_host_asio_test PRIVATE Threads::Threads)

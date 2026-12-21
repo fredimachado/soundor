@@ -112,6 +112,28 @@ Direct CLI invocations:
   with **Retry** and **Cancel** instead of switching drivers or falling back to
   WASAPI.
 
+### Automatic plugin session recall
+
+Launch a compatible plugin with `--asio-settings <bundle>`. After the first
+confirmed audio block, a normal close saves the plugin's VST3 component and
+controller state. The host restores it once on the next launch, before the
+editor opens or audio starts. Changing the buffer size or driver keeps the
+current edits in memory. State is saved only on close, so a crash loses
+edits made since the last successful save.
+
+Each VST3 class has one session at
+`%LOCALAPPDATA%\Soundor\vst3-host\sessions\<class-id>.v1`. Moving or updating
+a bundle with the same class ID reuses the session. The plugin decides which
+settings its state includes. ASIO routing is stored separately. The positional
+`--asio` mode and the regular host protocol do not read or write these sessions.
+
+To start fresh, close the host and move the class's file out of the sessions
+folder. A damaged or incompatible session starts with plugin defaults. Before
+replacing it, the host keeps the original with a `.rejected` suffix. If that
+backup already exists or cannot be created, the original stays in place.
+Unreadable files and states larger than 16 MiB are left alone. Check the
+terminal for restore or save warnings.
+
 ### Dependencies and licensing
 
 When `SOUNDOR_VST3_HOST_ASIO=ON`, CMake downloads pinned upstream archives into
@@ -131,7 +153,7 @@ SHA-256 verified, never committed to Git):
 
 ### Known shortcomings
 
-- **Windows x64 opt-in only**; no preset storage, dry mix, hot-plug guarantees,
+- **Windows x64 opt-in only**; no named preset library, dry mix, hot-plug guarantees,
   or measured round-trip latency calibration.
 - **Non-mutating rate handling**: reads the driver's current sample rate via
   `ASIOGetSampleRate()` and refuses to switch drivers, fall back to WASAPI, or
