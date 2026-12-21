@@ -428,6 +428,95 @@ namespace soundor::vst3host
         std::function<void()> uninitOle;
     };
 
+    /** Tracks initial plugin/editor acquisition separately from subsequent
+        reconfigurations so a failed load() or openEditor() can never be
+        mistaken for a ready plugin on Retry, while failed reconfiguration
+        preserves the live editor and forces explicit rollback reconfigure. */
+    enum class PluginAcquireStage
+    {
+        uninitialized,
+        ready,
+        failedInitial,
+    };
+
+    struct PluginLifecycle
+    {
+        PluginAcquireStage stage = PluginAcquireStage::uninitialized;
+        bool setupValid = false;
+        double configuredRate = 0.0;
+        int32_t configuredBlockSize = 0;
+
+        template <class LoadFn, class OpenEditorFn, class ReconfigureFn, class VerifyReadyFn>
+        bool prepare(double targetRate, int32_t targetBlockSize, LoadFn&& loadPlugin, OpenEditorFn&& openEditor,
+                     ReconfigureFn&& reconfigure, VerifyReadyFn&& verifyActiveWithEditor, bool& unrecoverable,
+                     std::string& error)
+        {
+            unrecoverable = false;
+            if (stage == PluginAcquireStage::failedInitial)
+            {
+                unrecoverable = true;
+                error = "initial VST3 plugin/editor acquisition failed; restart host to retry";
+                return false;
+            }
+
+            if (stage == PluginAcquireStage::uninitialized)
+            {
+                try
+                {
+                    if (! loadPlugin(targetRate, targetBlockSize, error))
+                    {
+                        stage = PluginAcquireStage::failedInitial;
+                        setupValid = false;
+                        unrecoverable = true;
+                        return false;
+                    }
+                    if (! openEditor(error) || ! verifyActiveWithEditor(error))
+                    {
+                        stage = PluginAcquireStage::failedInitial;
+                        setupValid = false;
+                        unrecoverable = true;
+                        return false;
+                    }
+                }
+                catch (const std::exception& ex)
+                {
+                    stage = PluginAcquireStage::failedInitial;
+                    setupValid = false;
+                    unrecoverable = true;
+                    error = ex.what();
+                    return false;
+                }
+                stage = PluginAcquireStage::ready;
+                configuredRate = targetRate;
+                configuredBlockSize = targetBlockSize;
+                setupValid = true;
+                return true;
+            }
+
+            // Already acquired with a live editor: preserve editor on failed reconfigure.
+            if (! setupValid || std::fabs(configuredRate - targetRate) > 1e-3 || configuredBlockSize != targetBlockSize)
+            {
+                setupValid = false;
+                try
+                {
+                    if (! reconfigure(targetRate, targetBlockSize, error) || ! verifyActiveWithEditor(error))
+                        return false;
+                }
+                catch (const std::exception& ex)
+                {
+                    error = ex.what();
+                    return false;
+                }
+                configuredRate = targetRate;
+                configuredBlockSize = targetBlockSize;
+                setupValid = true;
+                return true;
+            }
+
+            return verifyActiveWithEditor(error);
+        }
+    };
+
     /** UI-owned restartable ASIO session controller. Retains outer editor and
         plugin across stream restarts, confirms playback only after a processed
         block, rolls back once on failed candidate switches, reconciles vendor
@@ -459,6 +548,10 @@ namespace soundor::vst3host
 
         /** Refreshes the cached ASIO device list while Idle (never while a stream is open). */
         void refreshDeviceList();
+
+        /** Records a fatal non-retryable error (such as initial plugin/editor
+            acquisition failure) and latches exit for clean teardown after unwind. */
+        void failAndClose(std::string error);
 
         /** Controls whether the next confirmed Apply persists settings to disk. */
         void setPersistConfirmed(bool persist) noexcept { hooks_.persistConfirmed = persist; }

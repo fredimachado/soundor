@@ -1016,72 +1016,120 @@ namespace soundor::vst3host
 
         std::string panelError;
         const bool panelOk = hooks_.openControlPanel ? hooks_.openControlPanel(panelError) : false;
+
+        // Keep controller guarded (busy) seamlessly from openControlPanel
+        // through every post-panel vendor query and any reopen so nested ticks
+        // or actions can never tear down or replace active_ mid-reconciliation.
+        struct TransitionGuard
+        {
+            bool& flag;
+            ~TransitionGuard() noexcept { flag = false; }
+        } guard { .flag = inTransition_ };
+        inTransition_ = true;
         inPanel_ = false;
+
         if (! panelOk)
             lastPanelError_ = panelError.empty() ? "ASIO Control Panel failed" : std::move(panelError);
 
-        if (exitLatched_ || shutdownDone_)
+        auto abortIfExitedOrPreserved = [&]() -> bool
         {
-            notifyStateChanged();
-            return;
-        }
+            if (exitLatched_ || shutdownDone_)
+            {
+                notifyStateChanged();
+                return true;
+            }
+            if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+            {
+                enterPreserved("ASIO backend entered preserved state during control panel");
+                return true;
+            }
+            if (! active_.has_value())
+            {
+                notifyStateChanged();
+                return true;
+            }
+            return false;
+        };
 
-        if (hooks_.isBackendPreserved && hooks_.isBackendPreserved())
+        auto checkAtomicSignals = [&]() -> bool
         {
-            enterPreserved("ASIO backend entered preserved state during control panel");
-            return;
-        }
+            if (panelInvalidated_ || panelFatal_)
+                return true;
+            if (hooks_.generation && hooks_.generation() != active_->startGeneration)
+                return true;
+            if (active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire))
+                return true;
+            return false;
+        };
 
-        if (! active_.has_value())
-        {
-            notifyStateChanged();
+        if (abortIfExitedOrPreserved())
             return;
-        }
-        AsioAttempt& attempt = *active_;
 
-        bool needsReopen = panelInvalidated_ || panelFatal_;
-        if (! needsReopen && hooks_.generation && hooks_.generation() != attempt.startGeneration)
-            needsReopen = true;
-        if (! needsReopen && attempt.stats != nullptr && attempt.stats->fatalError.load(std::memory_order_acquire))
-            needsReopen = true;
+        bool needsReopen = checkAtomicSignals();
         if (! needsReopen && hooks_.isStreamActive)
         {
             const auto streamActive = hooks_.isStreamActive();
-            if (! streamActive.has_value() || ! *streamActive)
+            if (abortIfExitedOrPreserved())
+                return;
+            if (! streamActive.has_value() || ! *streamActive || checkAtomicSignals())
                 needsReopen = true;
         }
+
+        double queriedRate = active_->report.rate;
+        bool hasQueriedRate = false;
         if (! needsReopen && hooks_.queryLiveRate)
         {
             double liveRate = 0.0;
-            if (! hooks_.queryLiveRate(liveRate) || ! std::isfinite(liveRate) || liveRate <= 0.0
-                || std::fabs(liveRate - attempt.report.rate) > 1e-3)
+            const bool rateOk = hooks_.queryLiveRate(liveRate);
+            if (abortIfExitedOrPreserved())
+                return;
+            if (! rateOk || ! std::isfinite(liveRate) || liveRate <= 0.0
+                || std::fabs(liveRate - active_->report.rate) > 1e-3 || checkAtomicSignals())
+            {
                 needsReopen = true;
+            }
+            else
+            {
+                queriedRate = liveRate;
+                hasQueriedRate = true;
+            }
         }
 
         if (needsReopen)
         {
-            if (attempt.stats != nullptr)
-                attempt.stats->muted.store(true, std::memory_order_release);
-            struct TransitionGuard
-            {
-                bool& flag;
-                ~TransitionGuard() noexcept { flag = false; }
-            } guard { .flag = inTransition_ };
-            inTransition_ = true;
+            if (active_->stats != nullptr)
+                active_->stats->muted.store(true, std::memory_order_release);
             if (! teardownActiveAttempt(false))
                 return;
-            if (exitLatched_)
+            if (exitLatched_ || shutdownDone_)
                 return;
             startCandidate(current, std::nullopt, false, true);
             return;
         }
 
+        if (hasQueriedRate)
+            active_->report.rate = queriedRate;
         if (hooks_.refreshLiveReport)
-            hooks_.refreshLiveReport(attempt.report);
+        {
+            hooks_.refreshLiveReport(active_->report);
+            if (abortIfExitedOrPreserved())
+                return;
+            if (checkAtomicSignals())
+            {
+                if (active_->stats != nullptr)
+                    active_->stats->muted.store(true, std::memory_order_release);
+                if (! teardownActiveAttempt(false))
+                    return;
+                if (exitLatched_ || shutdownDone_)
+                    return;
+                startCandidate(current, std::nullopt, false, true);
+                return;
+            }
+        }
         const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
-        attempt.lastProgressAtMs = now;
-        if (attempt.stats != nullptr)
-            attempt.lastProcessedBlocks = attempt.stats->processedBlocks.load(std::memory_order_relaxed);
+        active_->lastProgressAtMs = now;
+        if (active_->stats != nullptr)
+            active_->lastProcessedBlocks = active_->stats->processedBlocks.load(std::memory_order_relaxed);
         notifyStateChanged();
     }
 
@@ -1242,6 +1290,17 @@ namespace soundor::vst3host
                           + " ms)");
             }
         }
+    }
+
+    void AsioSessionController::failAndClose(std::string error)
+    {
+        if (std::holds_alternative<Preserved>(playback_) || std::holds_alternative<Closed>(playback_))
+            return;
+        if (result_.exitCode == 0)
+            result_.exitCode = 1;
+        if (result_.error.empty() && ! error.empty())
+            result_.error = std::move(error);
+        requestClose();
     }
 
     void AsioSessionController::requestClose()

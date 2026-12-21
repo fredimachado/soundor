@@ -1093,6 +1093,7 @@ namespace
         std::function<void(FakeAsioEnv&)> onPreparePlugin;
         std::function<void(FakeAsioEnv&)> onStartAttempt;
         std::function<void(FakeAsioEnv&)> onIsStreamActive;
+        std::function<void(FakeAsioEnv&)> onQueryLiveRate;
         std::function<void(FakeAsioEnv&)> onCloseAttempt;
         std::function<void(FakeAsioEnv&)> onPanel;
         std::function<void(FakeAsioEnv&)> onBeforeGateDrain;
@@ -1270,6 +1271,8 @@ namespace
             hooks.queryLiveRate = [this](double& outRate)
             {
                 ++queryLiveRateCalls;
+                if (onQueryLiveRate)
+                    onQueryLiveRate(*this);
                 if (! liveRateValid)
                     return false;
                 outRate = liveRate;
@@ -1743,7 +1746,73 @@ namespace
             controller.panel("AXE IO ASIO");
             CHECK(rateCallsDuringPanel == 0);
             CHECK(activeCallsDuringPanel == 0);
-            CHECK(env.queryLiveRateCalls > rateBeforePanel);
+            CHECK(env.queryLiveRateCalls - rateBeforePanel == 1);
+            controller.shutdown();
+        }
+
+        // 8b. Post-panel vendor queries (isStreamActive / queryLiveRate) remain guarded by
+        //     controller.busy(), preventing nested tick/teardown/replacement inside the query;
+        //     latched reset or close during queryLiveRate is honored after return.
+        {
+            // Nested tick + reset inside queryLiveRate: no teardown inside query, single reopen after.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            bool busyDuringRateQuery = false;
+            int stopsInsideQuery = -1;
+            int opensInsideQuery = -1;
+            env.onQueryLiveRate = [&](FakeAsioEnv& e)
+            {
+                busyDuringRateQuery = controllerPtr->busy();
+                const int stopsBefore = e.stopCalls;
+                const int opensBefore = e.openCalls;
+                e.generation.fetch_add(1, std::memory_order_release);
+                controllerPtr->tick();
+                stopsInsideQuery = e.stopCalls - stopsBefore;
+                opensInsideQuery = e.openCalls - opensBefore;
+            };
+
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            controller.panel("AXE IO ASIO");
+            CHECK(busyDuringRateQuery);
+            CHECK(stopsInsideQuery == 0);
+            CHECK(opensInsideQuery == 0);
+            CHECK(env.queryLiveRateCalls == 1);
+            CHECK(std::holds_alternative<Starting>(controller.playback()));
+            CHECK(env.openCalls == 2);
+            controller.shutdown();
+        }
+        {
+            // Nested tick + requestClose inside queryLiveRate: no teardown inside query, no reopen after.
+            FakeAsioEnv env;
+            AsioSessionController* controllerPtr = nullptr;
+            bool busyDuringRateQuery = false;
+            int stopsInsideQuery = -1;
+            env.onQueryLiveRate = [&](FakeAsioEnv& e)
+            {
+                busyDuringRateQuery = controllerPtr->busy();
+                const int stopsBefore = e.stopCalls;
+                e.generation.fetch_add(1, std::memory_order_release);
+                controllerPtr->tick();
+                controllerPtr->requestClose();
+                stopsInsideQuery = e.stopCalls - stopsBefore;
+            };
+
+            AsioSessionController controller(env.makeHooks(false));
+            controllerPtr = &controller;
+            controller.apply(initial);
+            env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+            controller.tick();
+
+            controller.panel("AXE IO ASIO");
+            CHECK(busyDuringRateQuery);
+            CHECK(stopsInsideQuery == 0);
+            CHECK(controller.exitRequested());
+            CHECK(env.openCalls == 1);
             controller.shutdown();
         }
 
@@ -2134,6 +2203,129 @@ namespace
             CHECK(! controller.lastPanelError().empty());
             CHECK(std::holds_alternative<Playing>(controller.playback()));
             controller.shutdown();
+        }
+
+        // 10. PluginLifecycle distinguishes initial acquisition from previously opened plugin:
+        //     failed load/openEditor marks failedInitial (unrecoverable), never skips to configure
+        //     on retry, never starts audio without a ready editor, and never destroys plugin mid-call;
+        //     failed reconfiguration preserves live editor and forces explicit rollback configure.
+        {
+            // 10a: load throws after plugin allocation -> unrecoverable, retry refuses configure.
+            PluginLifecycle lc;
+            bool pluginAllocated = false;
+            int configureCalls = 0;
+            bool unrecoverable = false;
+            std::string err;
+            CHECK(! lc.prepare(
+                48000.0, 128,
+                [&](double, int32_t, std::string&) -> bool
+                {
+                    pluginAllocated = true;
+                    throw std::runtime_error("load failed");
+                },
+                [](std::string&) { return true; },
+                [&](double, int32_t, std::string&)
+                {
+                    ++configureCalls;
+                    return true;
+                },
+                [](std::string&) { return true; }, unrecoverable, err));
+            CHECK(pluginAllocated);
+            CHECK(unrecoverable);
+            CHECK(lc.stage == PluginAcquireStage::failedInitial);
+
+            // Subsequent Retry must NOT call configure or succeed without UI.
+            unrecoverable = false;
+            CHECK(! lc.prepare(
+                48000.0, 128, [](double, int32_t, std::string&) { return true; }, [](std::string&) { return true; },
+                [&](double, int32_t, std::string&)
+                {
+                    ++configureCalls;
+                    return true;
+                },
+                [](std::string&) { return true; }, unrecoverable, err));
+            CHECK(unrecoverable);
+            CHECK(configureCalls == 0);
+        }
+        {
+            // 10b: openEditor throws after load -> unrecoverable; controller fails cleanly without starting audio.
+            FakeAsioEnv env;
+            PluginLifecycle lc;
+            AsioSessionController* controllerPtr = nullptr;
+            bool pluginDestroyedMidPrepare = false;
+            AsioSessionHooks hooks = env.makeHooks(false);
+            hooks.preparePlugin = [&](const StreamReport& r, const AudioSettings& s, AsioAttempt&, std::string& err)
+            {
+                bool unrecoverable = false;
+                const bool ok = lc.prepare(
+                    r.rate, static_cast<int32_t>(s.frames),
+                    [&](double, int32_t, std::string&)
+                    {
+                        env.pluginLoaded = true;
+                        return true;
+                    },
+                    [](std::string&) -> bool { throw std::runtime_error("editor creation failed"); },
+                    [](double, int32_t, std::string&) { return true; }, [](std::string&) { return true; },
+                    unrecoverable, err);
+                if (! ok && unrecoverable && controllerPtr != nullptr)
+                    controllerPtr->failAndClose(err);
+                pluginDestroyedMidPrepare = ! env.pluginLoaded;
+                return ok;
+            };
+            AsioSessionController controller(std::move(hooks));
+            controllerPtr = &controller;
+            controller.apply(good);
+            CHECK(! pluginDestroyedMidPrepare);
+            CHECK(controller.exitRequested());
+            CHECK(env.startCalls == 0);
+            CHECK(! env.streamOpen);
+            CHECK(env.pluginLoaded); // destroyed only in terminal shutdown after unwind
+            controller.shutdown();
+            CHECK(! env.pluginLoaded);
+            CHECK(std::holds_alternative<Closed>(controller.playback()));
+        }
+        {
+            // 10c: ready plugin + failed reconfigure preserves ready stage and forces explicit rollback reconfigure.
+            PluginLifecycle lc;
+            int configureCalls = 0;
+            bool unrecoverable = false;
+            std::string err;
+            CHECK(lc.prepare(
+                48000.0, 128, [](double, int32_t, std::string&) { return true; }, [](std::string&) { return true; },
+                [&](double, int32_t, std::string&)
+                {
+                    ++configureCalls;
+                    return true;
+                },
+                [](std::string&) { return true; }, unrecoverable, err));
+            CHECK(lc.stage == PluginAcquireStage::ready);
+            CHECK(configureCalls == 0);
+
+            // Reconfigure to 64 fails -> stage remains ready (live editor preserved), setupValid becomes false.
+            CHECK(! lc.prepare(
+                48000.0, 64, [](double, int32_t, std::string&) { return true; }, [](std::string&) { return true; },
+                [&](double, int32_t, std::string&) -> bool
+                {
+                    ++configureCalls;
+                    throw std::runtime_error("configure 64 failed");
+                },
+                [](std::string&) { return true; }, unrecoverable, err));
+            CHECK(! unrecoverable);
+            CHECK(lc.stage == PluginAcquireStage::ready);
+            CHECK(! lc.setupValid);
+            CHECK(configureCalls == 1);
+
+            // Rollback back to 128 MUST explicitly reconfigure (not assume failed configure kept 128).
+            CHECK(lc.prepare(
+                48000.0, 128, [](double, int32_t, std::string&) { return true; }, [](std::string&) { return true; },
+                [&](double, int32_t, std::string&)
+                {
+                    ++configureCalls;
+                    return true;
+                },
+                [](std::string&) { return true; }, unrecoverable, err));
+            CHECK(configureCalls == 2);
+            CHECK(lc.setupValid);
         }
     }
 
