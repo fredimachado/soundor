@@ -42,7 +42,8 @@ namespace soundor::vst3host
         unsigned long buffer = 0;
         std::atomic<bool> linked { false };
         std::atomic<bool> running { false };
-        std::atomic<bool> realtime { false };
+        std::atomic<int> realtimePriority { 0 };
+        std::atomic<unsigned long> primedFrames { 0 };
         std::atomic<unsigned> inputErrors { 0 }, outputErrors { 0 };
         std::atomic<float> load { 0 };
 

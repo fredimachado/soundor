@@ -481,7 +481,11 @@ namespace soundor::vst3host
             ImGui::TextUnformatted(stream_->linked ? "Linked duplex" : "Unlinked duplex");
             ImGui::Text("Buffer errors: %u in / %u out", stream_->inputErrors.load(), stream_->outputErrors.load());
             ImGui::Text("Audio load: %.0f%%", static_cast<double>(stream_->load.load()) * 100);
-            ImGui::TextUnformatted(stream_->realtime ? "Real-time scheduling" : "Normal scheduling");
+            if (const int priority = stream_->realtimePriority.load())
+                ImGui::Text("Real-time scheduling (priority %d)", priority);
+            else
+                ImGui::TextUnformatted("Normal scheduling");
+            ImGui::Text("Playback priming: %lu frames", stream_->primedFrames.load());
 #endif
             ImGui::Text("Skipped blocks: %u", skipped_.load());
             ImGui::TextUnformatted("Input");

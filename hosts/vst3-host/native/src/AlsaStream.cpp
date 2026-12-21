@@ -1,7 +1,10 @@
 #include "AlsaStream.h"
 
+#include <SDL3/SDL_system.h>
+#include <SDL3/SDL_thread.h>
 #include <alsa/asoundlib.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -279,6 +282,22 @@ namespace soundor::vst3host
         int transfer(Pcm& side, size_t frames) noexcept
         {
             auto* pcm = side.handle.get();
+            // USB packets need not line up with a DSP period. Consuming a
+            // short prefix now can make poll wait for another full period
+            // (avail_min) when only the tail was missing.
+            while (! stopping.load(std::memory_order_relaxed))
+            {
+                const auto available = snd_pcm_avail_update(pcm);
+                if (available == -EINTR)
+                    continue;
+                if (available < 0 && available != -EAGAIN)
+                    return static_cast<int>(available);
+                if (available >= static_cast<snd_pcm_sframes_t>(frames))
+                    break;
+                const int ready = snd_pcm_wait(pcm, 25);
+                if (ready < 0 && ready != -EINTR)
+                    return ready;
+            }
             size_t done = 0;
             while (done < frames && ! stopping.load(std::memory_order_relaxed))
             {
@@ -326,6 +345,7 @@ namespace soundor::vst3host
             // A linked pair starts together. For independent PCMs reserve the
             // last period for the first rendered input before starting output.
             size_t remaining = full ? owner.buffer : std::max(2 * frames, owner.buffer - frames);
+            owner.primedFrames = remaining;
             if (! owner.linked)
                 remaining -= frames;
             operation = "prime playback";
@@ -373,14 +393,21 @@ namespace soundor::vst3host
         {
             sched_param priority {};
             priority.sched_priority = 1;
-            owner.realtime = pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority) == 0;
+            // Keep all broker calls before the first PCM start. Desktop users
+            // often have RealtimeKit but no direct real-time scheduling grant.
+            if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority) != 0)
+                SDL_SetLinuxThreadPriorityAndPolicy(gettid(), SDL_THREAD_PRIORITY_HIGH, SCHED_RR);
+            const int policy = sched_getscheduler(0) & ~SCHED_RESET_ON_FORK;
+            if ((policy == SCHED_FIFO || policy == SCHED_RR) && sched_getparam(0, &priority) == 0)
+                owner.realtimePriority = priority.sched_priority;
+            bool extraPlayback = false;
             unsigned failures = 0;
             int result = 0;
             while (! stopping.load(std::memory_order_relaxed))
             {
                 // A USB stream can overrun even during prepare/start. Keep
                 // those errors inside the same bounded recovery as normal I/O.
-                result = prime(failures >= 2);
+                result = prime(extraPlayback || failures >= 2);
                 unsigned good = 0;
                 while (result >= 0 && ! stopping.load(std::memory_order_relaxed))
                 {
@@ -399,6 +426,11 @@ namespace soundor::vst3host
                 if (stopping || (result != -EPIPE && result != -ESTRPIPE))
                     break;
                 (capturing ? owner.inputErrors : owner.outputErrors).fetch_add(1, std::memory_order_relaxed);
+                // A single late wakeup during an otherwise healthy stream
+                // used to reset to the same short queue on every restart.
+                // Use the remaining playback period until the next Apply.
+                if (result == -EPIPE && ! capturing && owner.running)
+                    extraPlayback = true;
                 if (++failures > 8)
                     break;
                 if (good < 8 && owner.linked && snd_pcm_unlink(input.handle.get()) == 0)

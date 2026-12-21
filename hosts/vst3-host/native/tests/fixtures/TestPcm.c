@@ -11,6 +11,7 @@ struct test_pcm
     snd_pcm_ioplug_t io;
     unsigned transfers;
     int wide;
+    int split;
 };
 static int start_pcm(snd_pcm_ioplug_t* io)
 {
@@ -29,10 +30,22 @@ static snd_pcm_sframes_t position(snd_pcm_ioplug_t* io)
 {
     uint64_t ticks = 0;
     const snd_pcm_uframes_t current = io->buffer_size ? io->hw_ptr % io->buffer_size : 0;
+    struct test_pcm* test = (struct test_pcm*)io;
+    // A USB packet can arrive before a whole capture period is available.
+    if (test->wide && io->stream == SND_PCM_STREAM_CAPTURE && io->state == SND_PCM_STATE_RUNNING && ! test->split)
+    {
+        test->split = 1;
+        return io->period_size / 2;
+    }
     if (read(io->poll_fd, &ticks, sizeof ticks) != sizeof ticks)
         return current;
     if (! io->buffer_size || io->state != SND_PCM_STATE_RUNNING)
         return current;
+    if (test->split == 1)
+    {
+        test->split = 2;
+        return io->period_size % io->buffer_size;
+    }
     return (current + io->period_size) % io->buffer_size;
 }
 
@@ -70,6 +83,8 @@ static snd_pcm_sframes_t transfer(snd_pcm_ioplug_t* io, const snd_pcm_channel_ar
     {
         if (test->wide)
         {
+            if (test->split == 1)
+                return -EIO; // The host consumed the partial packet before the wakeup.
             int32_t* dest = (int32_t*)areas[0].addr + offset * 2;
             for (snd_pcm_uframes_t i = 0; i < frames; ++i)
             {

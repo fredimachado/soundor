@@ -47,11 +47,22 @@ It supports interleaved float and signed 16-, 24- and 32-bit PCM.
 Start at 128 frames and three periods. The panel displays negotiated
 period size, capture and playback buffer capacities in frames, whether ALSA
 linked the streams and whether the audio thread obtained real-time priority.
+The worker first requests real-time scheduling directly, then tries the
+desktop real-time service through SDL if the direct request fails. Without
+either grant it continues at normal priority. The panel shows the priority
+reported by Linux at startup.
+
 The VST3 processes one negotiated period at a time. On a buffer error the
 worker stops both streams, primes playback with silence and restarts the pair.
 If linked startup fails it tries starting capture first, then starts playback
 with the first processed block queued. Persistent errors identify the failing
 operation and report separate error counts.
+
+Playback priming shows how many frames are queued at playback start. After
+a playback underrun during a running stream, the player fills the remaining
+playback capacity on restart. At 128 frames and three periods, this changes
+the target from 256 to 384 frames, adding about 2.7 ms at 48 kHz. Apply or
+restart to try the shorter queue again.
 
 The panel counts input and output buffer errors separately.
 Audio load estimates the fraction of real time used for processing. Skipped

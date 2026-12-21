@@ -97,6 +97,7 @@ try
             }
             require(calls >= 64 && transport.inputErrors >= 1 && transport.outputErrors >= (usb ? 2U : 1U),
                     "ALSA did not resume after capture and playback xruns");
+            require(transport.primedFrames == 384, "ALSA did not retain playback headroom after an underrun");
         }
         for (int periods : { 2, 3, 4 })
         {
