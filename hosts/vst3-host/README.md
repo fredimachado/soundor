@@ -64,6 +64,15 @@ playback capacity on restart. At 128 frames and three periods, this changes
 the target from 256 to 384 frames, adding about 2.7 ms at 48 kHz. Apply or
 restart to try the shorter queue again.
 
+On Linux use **Test I/O** to restart the selected device with the same settings
+and send silence to every output without processing the effect. This test
+does not save routing. Use **Stop** to end it or **Start audio** to play.
+Compare buffer errors over the same interval in each mode. Peak render shows
+the longest render (including PCM conversion) alongside one period in ms.
+Over budget counts renders longer than a period. Peak I/O reports the longest
+capture and playback transfers including waits, excluding the first block
+after each start. Peaks include time the OS ran other tasks.
+
 The panel counts input and output buffer errors separately.
 Audio load estimates the fraction of real time used for processing. Skipped
 blocks count callbacks silenced while the plug-in was busy. Restarting the

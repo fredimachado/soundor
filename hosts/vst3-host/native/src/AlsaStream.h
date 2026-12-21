@@ -46,6 +46,8 @@ namespace soundor::vst3host
         std::atomic<unsigned long> primedFrames { 0 };
         std::atomic<unsigned> inputErrors { 0 }, outputErrors { 0 };
         std::atomic<float> load { 0 };
+        std::atomic<float> peakReadMs { 0 }, peakRenderMs { 0 }, peakWriteMs { 0 };
+        std::atomic<unsigned> overBudget { 0 };
 
     private:
         struct State;

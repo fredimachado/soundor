@@ -11,6 +11,7 @@ struct test_pcm
     snd_pcm_ioplug_t io;
     unsigned transfers;
     int wide;
+    int expect_silence;
     int split;
 };
 static int start_pcm(snd_pcm_ioplug_t* io)
@@ -73,7 +74,7 @@ static snd_pcm_sframes_t transfer(snd_pcm_ioplug_t* io, const snd_pcm_channel_ar
         }
         const int32_t* data = (const int32_t*)areas[0].addr + offset * 6;
         for (snd_pcm_uframes_t i = 0; i < frames; ++i)
-            for (unsigned c = 2; c < 6; ++c)
+            for (unsigned c = test->expect_silence ? 0 : 2; c < 6; ++c)
                 if (data[i * 6 + c] != 0)
                     return -EIO;
     }
@@ -145,6 +146,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundor_test)
     const unsigned access = SND_PCM_ACCESS_RW_INTERLEAVED;
     const int wide = strcmp(name, "soundor_usb") == 0;
     ((struct test_pcm*)io)->wide = wide;
+    ((struct test_pcm*)io)->expect_silence = getenv("SOUNDOR_TEST_EXPECT_SILENCE") != NULL;
     const unsigned format = wide ? SND_PCM_FORMAT_S32_LE : SND_PCM_FORMAT_S24_3LE;
     const unsigned channels = wide && stream == SND_PCM_STREAM_PLAYBACK ? 6 : 2;
     if (snd_pcm_ioplug_set_param_list(io, SND_PCM_IOPLUG_HW_ACCESS, 1, &access) < 0

@@ -87,7 +87,8 @@ try
                         return false;
                     std::copy_n(in[0], frames, out[0]);
                     std::copy_n(in[1], frames, out[1]);
-                    ++calls;
+                    if (++calls == 40)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     return true;
                 });
             for (int n = 0; n < 200 && calls < 64; ++n)
@@ -98,6 +99,28 @@ try
             require(calls >= 64 && transport.inputErrors >= 1 && transport.outputErrors >= (usb ? 2U : 1U),
                     "ALSA did not resume after capture and playback xruns");
             require(transport.primedFrames == 384, "ALSA did not retain playback headroom after an underrun");
+            require(transport.overBudget > 0 && transport.peakRenderMs >= 4.0F && transport.peakReadMs > 0,
+                    "ALSA did not report the slow render block or capture timing");
+        }
+        {
+            AudioSettings saved { .driver = "soundor_usb", .input = 2, .frames = 128 };
+            saveSettings(file, saved);
+            NativeAudio audio(plugin, file);
+            audio.initialize();
+            // Leave a different saved route so any write by the test is visible.
+            saved.frames = 256;
+            saveSettings(file, saved);
+            require(setenv("SOUNDOR_TEST_EXPECT_SILENCE", "1", 1) == 0, "Failed to arm the test PCM");
+            audio.testDevice();
+            for (int n = 0; n < 200 && audio.processedBlocks() < 64; ++n)
+            {
+                audio.poll();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            audio.stop();
+            unsetenv("SOUNDOR_TEST_EXPECT_SILENCE");
+            require(! audio.confirmed() && audio.processedBlocks() >= 64, "Silent test failed or confirmed a session");
+            require(std::get<AudioSettings>(readSettings(file)) == saved, "Silent test changed the saved route");
         }
         for (int periods : { 2, 3, 4 })
         {

@@ -32,6 +32,9 @@ namespace soundor::vst3host
         bool confirmed() const { return confirmed_; }
         unsigned processedBlocks() const { return blocks_.load(); }
         void check();
+#if defined(__linux__)
+        void testDevice() { command_ = Command::test; }
+#endif
 
     private:
 #if defined(__APPLE__)
@@ -52,13 +55,14 @@ namespace soundor::vst3host
         {
             none,
             start,
+            test,
             permission,
             stop,
             refresh
         };
         void refresh();
         const Device* selected() const;
-        void start();
+        void start(bool silent);
         bool processBlock(const float* const* in, float** out, size_t frames) noexcept;
 #if defined(__APPLE__)
         static int callback(const void*, void*, unsigned long, const PaStreamCallbackTimeInfo*, PaStreamCallbackFlags,
@@ -81,6 +85,7 @@ namespace soundor::vst3host
         std::string status_;
         bool confirmed_ = false;
         bool saved_ = false;
+        bool silentTest_ = false;
 #if defined(__APPLE__)
         bool initialized_ = false;
         PaStream* stream_ = nullptr;

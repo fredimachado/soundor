@@ -157,13 +157,14 @@ namespace soundor::vst3host
 #else
         stream_.reset();
 #endif
+        silentTest_ = false;
         process_.reset();
         monitor_.inputPeak.store(0);
         monitor_.outputPeak.store(0);
         status_.clear();
     }
 
-    void NativeAudio::start()
+    void NativeAudio::start(bool silent)
     {
         const auto* device = selected();
         if (! device)
@@ -175,6 +176,7 @@ namespace soundor::vst3host
             throw std::runtime_error("Choose available input and output channels.");
         stop();
         active_ = draft_;
+        silentTest_ = silent;
         Setup setup;
 #if defined(__APPLE__)
         const double latency = static_cast<double>(active_.frames) / device->rate;
@@ -217,11 +219,14 @@ namespace soundor::vst3host
         inputCount_ = static_cast<size_t>(stream_->inputs);
         outputCount_ = static_cast<size_t>(stream_->outputs);
 #endif
-        layout_.configure(plugin_, setup, active_.stereoInput);
-        process_ = std::make_unique<LiveProcess>(plugin_);
-        render_ = { .capacity = static_cast<size_t>(setup.blockSize),
-                    .monitor = &monitor_,
-                    .stereoInput = active_.stereoInput };
+        if (! silentTest_)
+        {
+            layout_.configure(plugin_, setup, active_.stereoInput);
+            process_ = std::make_unique<LiveProcess>(plugin_);
+            render_ = { .capacity = static_cast<size_t>(setup.blockSize),
+                        .monitor = &monitor_,
+                        .stereoInput = active_.stereoInput };
+        }
         blocks_ = 0;
         skipped_ = 0;
         lastBlocks_ = 0;
@@ -238,8 +243,20 @@ namespace soundor::vst3host
         std::snprintf(status, sizeof status,
                       "%d Hz / %d frames per period\nBuffer: %lu in / %lu out\nPCM: %d in / %d out", stream_->rate,
                       stream_->frames, stream_->captureBuffer, stream_->buffer, stream_->inputs, stream_->outputs);
-        stream_->start([this](const float* const* in, float** out, size_t frames)
-                       { return processBlock(in, out, frames); });
+        if (silentTest_)
+        {
+            stream_->start(
+                [this](const float* const*, float** out, size_t frames)
+                {
+                    for (size_t ch = 0; ch < outputCount_; ++ch)
+                        std::fill_n(out[ch], frames, 0.0F);
+                    blocks_.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                });
+        }
+        else
+            stream_->start([this](const float* const* in, float** out, size_t frames)
+                           { return processBlock(in, out, frames); });
 #endif
         status_ = status;
     }
@@ -318,7 +335,7 @@ namespace soundor::vst3host
                         return;
                     }
 #endif
-                    start();
+                    start(action == Command::test);
                 }
             }
             if (! stream_)
@@ -344,6 +361,8 @@ namespace soundor::vst3host
             {
                 lastBlocks_ = blocks;
                 progress_ = now;
+                if (silentTest_)
+                    return;
                 confirmed_ = true;
                 if (! saved_)
                 {
@@ -384,7 +403,10 @@ namespace soundor::vst3host
         ImGui::SetItemTooltip("Output volume");
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(stream_ ? "Live" : message_.empty() ? "Stopped" : "Check audio");
+        ImGui::TextUnformatted(silentTest_        ? "Testing I/O"
+                               : stream_          ? "Live"
+                               : message_.empty() ? "Stopped"
+                                                  : "Check audio");
         ImGui::SameLine();
     }
 
@@ -456,8 +478,18 @@ namespace soundor::vst3host
         }
         ImGui::Spacing();
         ImGui::BeginDisabled(! device || ! device->unavailable.empty() || command_ == Command::permission);
-        if (ImGui::Button(stream_ ? "Apply" : "Start audio"))
+        if (ImGui::Button(stream_ && ! silentTest_ ? "Apply" : "Start audio"))
             command_ = Command::start;
+#if defined(__linux__)
+        if (! silentTest_)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("Test I/O"))
+                testDevice();
+            ImGui::SetItemTooltip(
+                "Restart with these settings. Read input and send silence without running the effect.");
+        }
+#endif
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (stream_)
@@ -478,6 +510,8 @@ namespace soundor::vst3host
             ImGui::Text("Buffer errors: %u in / %u out", inputErrors_.load(), outputErrors_.load());
             ImGui::Text("Audio load: %.0f%%", Pa_GetStreamCpuLoad(stream_) * 100);
 #else
+            if (silentTest_)
+                ImGui::TextUnformatted("Silent I/O test (no effect)");
             ImGui::TextUnformatted(stream_->linked ? "Linked duplex" : "Unlinked duplex");
             ImGui::Text("Buffer errors: %u in / %u out", stream_->inputErrors.load(), stream_->outputErrors.load());
             ImGui::Text("Audio load: %.0f%%", static_cast<double>(stream_->load.load()) * 100);
@@ -486,6 +520,14 @@ namespace soundor::vst3host
             else
                 ImGui::TextUnformatted("Normal scheduling");
             ImGui::Text("Playback priming: %lu frames", stream_->primedFrames.load());
+            ImGui::Text("Peak render: %.2f / %.2f ms", static_cast<double>(stream_->peakRenderMs.load()),
+                        1000.0 * stream_->frames / stream_->rate);
+            ImGui::Text("Over budget: %u blocks", stream_->overBudget.load());
+            ImGui::Text("Peak I/O: %.2f in / %.2f out ms", static_cast<double>(stream_->peakReadMs.load()),
+                        static_cast<double>(stream_->peakWriteMs.load()));
+            ImGui::SetItemTooltip("Longest capture and playback transfers, including waits. Excludes startup blocks.");
+            if (silentTest_)
+                return;
 #endif
             ImGui::Text("Skipped blocks: %u", skipped_.load());
             ImGui::TextUnformatted("Input");

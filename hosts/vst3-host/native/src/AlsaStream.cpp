@@ -361,28 +361,46 @@ namespace soundor::vst3host
             return snd_pcm_start(input.handle.get());
         }
 
+        // Only this worker writes the high-water marks. No locks or logging
+        // in the audio path. Wall time includes preemption during each phase.
+        static void peak(std::atomic<float>& maximum, std::chrono::steady_clock::duration span) noexcept
+        {
+            const auto ms = std::chrono::duration<float, std::milli>(span).count();
+            if (ms > maximum.load(std::memory_order_relaxed))
+                maximum.store(ms, std::memory_order_relaxed);
+        }
+
         int block(bool first) noexcept
         {
             using Clock = std::chrono::steady_clock;
             const auto frames = static_cast<size_t>(owner.frames);
             operation = "read capture";
             capturing = true;
+            const auto read = Clock::now();
             int result = transfer(input, frames);
+            const auto start = Clock::now();
+            if (! first)
+                peak(owner.peakReadMs, start - read);
             if (result < 0)
                 return result;
-            const auto start = Clock::now();
             operation = "process plug-in";
             input.convert(frames, true);
             if (! process(input.planes.data(), output.planes.data(), frames))
                 return -EIO;
             output.convert(frames, false);
-            const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+            const auto rendered = Clock::now();
+            peak(owner.peakRenderMs, rendered - start);
+            const auto elapsed = std::chrono::duration<double>(rendered - start).count();
+            if (elapsed * owner.rate > owner.frames)
+                owner.overBudget.fetch_add(1, std::memory_order_relaxed);
             const auto fraction = static_cast<float>(elapsed * owner.rate / owner.frames);
             owner.load.store(0.9F * owner.load.load(std::memory_order_relaxed) + 0.1F * fraction,
                              std::memory_order_relaxed);
             capturing = false;
             operation = "write playback";
             result = transfer(output, frames);
+            if (! first)
+                peak(owner.peakWriteMs, Clock::now() - rendered);
             if (result < 0 || ! first || owner.linked)
                 return result;
             operation = "start playback";
@@ -396,7 +414,9 @@ namespace soundor::vst3host
             // Keep all broker calls before the first PCM start. Desktop users
             // often have RealtimeKit but no direct real-time scheduling grant.
             if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &priority) != 0)
-                SDL_SetLinuxThreadPriorityAndPolicy(gettid(), SDL_THREAD_PRIORITY_HIGH, SCHED_RR);
+                // SDL learns the broker's ceiling on first use. Request the
+                // same ceiling on Apply instead of a fraction of the cached value.
+                SDL_SetLinuxThreadPriorityAndPolicy(gettid(), SDL_THREAD_PRIORITY_TIME_CRITICAL, SCHED_RR);
             const int policy = sched_getscheduler(0) & ~SCHED_RESET_ON_FORK;
             if ((policy == SCHED_FIFO || policy == SCHED_RR) && sched_getparam(0, &priority) == 0)
                 owner.realtimePriority = priority.sched_priority;
