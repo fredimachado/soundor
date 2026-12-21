@@ -191,3 +191,126 @@ configure_file("${SOUNDOR_SDL_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/sd
 configure_file("${SOUNDOR_MINIAUDIO_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/licenses/miniaudio/LICENSE.txt" COPYONLY)
 configure_file("${SOUNDOR_IMGUI_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/imgui/LICENSE.txt" COPYONLY)
 configure_file("${SOUNDOR_INTER_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/inter/LICENSE.txt" COPYONLY)
+
+# ── Opt-in Windows ASIO dependencies (never fetched in default builds) ─────
+
+if(WIN32 AND SOUNDOR_VST3_HOST_ASIO)
+  # Pinned PortAudio master commit (raises CMake minimum to 3.10 for CMake 4+
+  # and fixes ASIO channel selector validation) plus Steinberg ASIO SDK 2.3.5
+  # (dual-licensed GPLv3 / Proprietary Steinberg ASIO License).
+  set(SOUNDOR_PORTAUDIO_REVISION "628552cae0e9fefc3d035cc86ad93fa7574928cf")
+  set(SOUNDOR_PORTAUDIO_SHA256 "b1e9c9e1e1dd34095cb32947390ea93a02eb982c39c8a84f8e1c83d1ffd9ede3")
+  set(SOUNDOR_ASIO_SDK_VERSION "2.3.5_2026-12-10")
+  set(SOUNDOR_ASIO_SDK_SHA256 "ef5c3d2d6ce0ee83adfd90dad9fc1c77a7e0e82e46218312ff610919503d8da6")
+
+  soundor_vst3_host_archive(soundor_portaudio
+    "https://github.com/PortAudio/portaudio/archive/${SOUNDOR_PORTAUDIO_REVISION}.tar.gz"
+    ${SOUNDOR_PORTAUDIO_SHA256} "portaudio-${SOUNDOR_PORTAUDIO_REVISION}.tar.gz" SOUNDOR_PORTAUDIO_DIR)
+  soundor_vst3_host_archive(soundor_asio_sdk
+    "https://download.steinberg.net/sdk_downloads/ASIO-SDK_${SOUNDOR_ASIO_SDK_VERSION}.zip"
+    ${SOUNDOR_ASIO_SDK_SHA256} "ASIO-SDK_${SOUNDOR_ASIO_SDK_VERSION}.zip" SOUNDOR_ASIO_SDK_DIR)
+
+  if(EXISTS "${SOUNDOR_ASIO_SDK_DIR}/common/asio.h")
+    set(SOUNDOR_ASIO_ROOT "${SOUNDOR_ASIO_SDK_DIR}")
+  elseif(EXISTS "${SOUNDOR_ASIO_SDK_DIR}/ASIOSDK/common/asio.h")
+    set(SOUNDOR_ASIO_ROOT "${SOUNDOR_ASIO_SDK_DIR}/ASIOSDK")
+  else()
+    message(FATAL_ERROR "ASIO SDK headers were not found under ${SOUNDOR_ASIO_SDK_DIR}")
+  endif()
+
+  # Compile Steinberg ASIO SDK host helpers once as a private static library
+  # without UNICODE (asiolist.cpp calls ANSI registry APIs).
+  add_library(soundor_asio_sdk STATIC
+    "${SOUNDOR_ASIO_ROOT}/common/asio.cpp"
+    "${SOUNDOR_ASIO_ROOT}/host/asiodrivers.cpp"
+    "${SOUNDOR_ASIO_ROOT}/host/pc/asiolist.cpp")
+  target_include_directories(soundor_asio_sdk SYSTEM PUBLIC
+    "${SOUNDOR_ASIO_ROOT}"
+    "${SOUNDOR_ASIO_ROOT}/common"
+    "${SOUNDOR_ASIO_ROOT}/host"
+    "${SOUNDOR_ASIO_ROOT}/host/pc")
+  target_link_libraries(soundor_asio_sdk PUBLIC ole32 uuid)
+  if(MSVC)
+    target_compile_options(soundor_asio_sdk PRIVATE /W0)
+  else()
+    target_compile_options(soundor_asio_sdk PRIVATE -w)
+  endif()
+
+  # Expose ASIO::host before configuring PortAudio so PortAudio skips its
+  # unverified FindASIO download and links our SHA-256-verified target.
+  add_library(ASIO::host INTERFACE IMPORTED)
+  target_link_libraries(ASIO::host INTERFACE soundor_asio_sdk)
+
+  # Adapt PortAudio pa_asio.cpp for ASIO SDK 2.3.5 ASIOInt32 signatures
+  # (upstream PortAudio PR #1210; idempotent across reconfigures).
+  set(soundor_pa_asio "${SOUNDOR_PORTAUDIO_DIR}/src/hostapi/asio/pa_asio.cpp")
+  file(READ "${soundor_pa_asio}" soundor_pa_asio_src)
+  set(soundor_pa_asio_updated "${soundor_pa_asio_src}")
+  string(REPLACE
+    "static void bufferSwitch(long index, ASIOBool processNow);"
+    "static void bufferSwitch(ASIOInt32 index, ASIOBool processNow);"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, long index, ASIOBool processNow);"
+    "static ASIOTime *bufferSwitchTimeInfo(ASIOTime *timeInfo, ASIOInt32 index, ASIOBool processNow);"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "static long asioMessages(long selector, long value, void* message, double* opt);"
+    "static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt);"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "    long inputChannelCount, outputChannelCount;\n    long bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;"
+    "    ASIOInt32 inputChannelCount, outputChannelCount;\n    ASIOInt32 bufferMinSize, bufferMaxSize, bufferPreferredSize, bufferGranularity;"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "    long asioInputLatencyFrames, asioOutputLatencyFrames;"
+    "    ASIOInt32 asioInputLatencyFrames, asioOutputLatencyFrames;"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "    long numSources=32;"
+    "    ASIOInt32 numSources=32;"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "static void bufferSwitch(long index, ASIOBool directProcess)"
+    "static void bufferSwitch(ASIOInt32 index, ASIOBool directProcess)"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, long index, ASIOBool directProcess )"
+    "static ASIOTime *bufferSwitchTimeInfo( ASIOTime *timeInfo, ASIOInt32 index, ASIOBool directProcess )"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  string(REPLACE
+    "static long asioMessages(long selector, long value, void* message, double* opt)"
+    "static ASIOInt32 asioMessages(ASIOInt32 selector, ASIOInt32 value, void* message, double* opt)"
+    soundor_pa_asio_updated "${soundor_pa_asio_updated}")
+  if(NOT "${soundor_pa_asio_updated}" STREQUAL "${soundor_pa_asio_src}")
+    file(WRITE "${soundor_pa_asio}" "${soundor_pa_asio_updated}")
+  endif()
+
+  function(soundor_vst3_host_portaudio)
+    set(BUILD_SHARED_LIBS OFF)
+    set(CMAKE_C_CLANG_TIDY "")
+    set(CMAKE_CXX_CLANG_TIDY "")
+    set(PA_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(PA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(PA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(PA_ENABLE_DEBUG_OUTPUT OFF CACHE BOOL "" FORCE)
+    set(PA_USE_ASIO ON CACHE BOOL "" FORCE)
+    set(PA_USE_DS OFF CACHE BOOL "" FORCE)
+    set(PA_USE_WMME OFF CACHE BOOL "" FORCE)
+    set(PA_USE_WASAPI OFF CACHE BOOL "" FORCE)
+    set(PA_USE_WDMKS OFF CACHE BOOL "" FORCE)
+    set(PA_USE_WDMKS_DEVICE_INFO OFF CACHE BOOL "" FORCE)
+    set(PA_USE_JACK OFF CACHE BOOL "" FORCE)
+    set(PA_USE_SKELETON OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${SOUNDOR_PORTAUDIO_DIR}" "${CMAKE_BINARY_DIR}/_deps/portaudio-build" EXCLUDE_FROM_ALL SYSTEM)
+    if(MSVC)
+      target_compile_options(portaudio PRIVATE /W0)
+    else()
+      target_compile_options(portaudio PRIVATE -w)
+    endif()
+  endfunction()
+  soundor_vst3_host_portaudio()
+
+  configure_file("${SOUNDOR_PORTAUDIO_DIR}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/portaudio/LICENSE.txt" COPYONLY)
+  configure_file("${SOUNDOR_ASIO_ROOT}/LICENSE.txt" "${CMAKE_BINARY_DIR}/licenses/asiosdk/LICENSE.txt" COPYONLY)
+endif()

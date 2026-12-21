@@ -30,6 +30,11 @@ option(SOUNDOR_VST3_HOST_BUILD_TESTS "Build the self-test and the fixture plugin
 option(SOUNDOR_VST3_HOST_WARNINGS_AS_ERRORS "Treat warnings in the host's own sources as errors" OFF)
 option(SOUNDOR_VST3_HOST_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(SOUNDOR_VST3_HOST_CLANG_TIDY "Check the host's own sources with clang-tidy" OFF)
+option(SOUNDOR_VST3_HOST_ASIO "Enable opt-in Windows ASIO live-play mode (PortAudio + Steinberg ASIO SDK)" OFF)
+
+if(SOUNDOR_VST3_HOST_ASIO AND NOT WIN32)
+  message(FATAL_ERROR "SOUNDOR_VST3_HOST_ASIO is only supported on Windows.")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -156,6 +161,11 @@ if(WIN32)
   target_sources(soundor-vst3-host PRIVATE native/src/EventLoopWindows.cpp native/src/EditorWindowWindows.cpp
                                            native/src/EditorAreaWindows.cpp)
   target_link_libraries(soundor-vst3-host PRIVATE user32 gdi32)
+  if(SOUNDOR_VST3_HOST_ASIO)
+    target_sources(soundor-vst3-host PRIVATE native/src/AsioCore.cpp native/src/AsioRuntime.cpp)
+    target_compile_definitions(soundor-vst3-host PRIVATE SOUNDOR_VST3_HOST_HAS_ASIO=1)
+    target_link_libraries(soundor-vst3-host PRIVATE portaudio ASIO::host)
+  endif()
 elseif(APPLE)
   target_sources(soundor-vst3-host PRIVATE native/src/EventLoopMac.mm native/src/EditorWindowMac.mm
                                            native/src/EditorAreaMac.mm)

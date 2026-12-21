@@ -243,8 +243,8 @@ namespace soundor::vst3host
             result_.timedOutWaitingForCallback = true;
             result_.exitCode = 1;
             if (result_.error.empty())
-                result_.error = "no ASIO audio callback arrived within " + std::to_string(hooks_.firstCallbackTimeoutMs)
-                                + " ms";
+                result_.error =
+                    "no ASIO audio callback arrived within " + std::to_string(hooks_.firstCallbackTimeoutMs) + " ms";
             requestClose();
         }
     }

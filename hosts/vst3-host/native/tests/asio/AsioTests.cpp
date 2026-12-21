@@ -65,9 +65,8 @@ namespace
 
         // Valid --asio
         {
-            const std::array<std::string_view, 5> args {
-                "--asio", "D:/code/Centish/.soundor/dist/vst3/Centish.vst3", "AXE IO ASIO", "2", "128"
-            };
+            const std::array<std::string_view, 5> args { "--asio", "D:/code/Centish/.soundor/dist/vst3/Centish.vst3",
+                                                         "AXE IO ASIO", "2", "128" };
             const Request req = parseAsio(args);
             CHECK(std::holds_alternative<Play>(req));
             if (const auto* play = std::get_if<Play>(&req))
@@ -251,8 +250,8 @@ namespace
                 auto* dst = reinterpret_cast<float*>(planar.data());
                 for (size_t i = 0; i < monoIn.size(); ++i)
                 {
-                    dst[i] = monoIn[i] * 1.0F;                 // L = +0.4
-                    dst[shortFrames + i] = monoIn[i] * -0.5F;  // R = -0.2
+                    dst[i] = monoIn[i] * 1.0F;                // L = +0.4
+                    dst[shortFrames + i] = monoIn[i] * -0.5F; // R = -0.2
                 }
                 CHECK(extractPlanarStereo(planar, shortFrames, left, right));
                 return ProcessStatus::ok;
@@ -588,9 +587,16 @@ namespace
         CHECK(! destroyedWhileCallbackActive.load());
         CHECK(! callbackObservedDestroyed.load());
         const std::vector<std::string> expected {
-            "runLoop",      "cancelTimer",          "invalidateQueuedWork", "stopStream",
-            "closeStream",  "closeEditor",          "destroyCallbackState", "destroyPlugin",
-            "terminateAudioBackend", "uninitOle",
+            "runLoop",
+            "cancelTimer",
+            "invalidateQueuedWork",
+            "stopStream",
+            "closeStream",
+            "closeEditor",
+            "destroyCallbackState",
+            "destroyPlugin",
+            "terminateAudioBackend",
+            "uninitOle",
         };
         CHECK(order == expected);
     }

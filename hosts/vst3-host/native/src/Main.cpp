@@ -11,12 +11,19 @@
 #include "Session.h"
 #include "Version.h"
 
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+    #include "AsioCore.h"
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
     #ifndef NOMINMAX
@@ -104,6 +111,30 @@ namespace
 
 int main(int argc, char** argv)
 {
+#if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
+    if (argc >= 2 && (std::string_view(argv[1]) == "--asio-list" || std::string_view(argv[1]) == "--asio"))
+    {
+        std::vector<std::string_view> asioArgs;
+        asioArgs.reserve(static_cast<size_t>(argc - 1));
+        for (int i = 1; i < argc; ++i)
+            asioArgs.emplace_back(argv[i]);
+        try
+        {
+            const Request request = parseAsio(asioArgs);
+            return runAsio(request);
+        }
+        catch (const std::invalid_argument& error)
+        {
+            std::fprintf(stderr,
+                         "soundor-vst3-host: %s\n"
+                         "usage: soundor-vst3-host --asio-list\n"
+                         "       soundor-vst3-host --asio <bundle> <driver> <input> <frames>\n",
+                         error.what());
+            return 64;
+        }
+    }
+#endif
+
     bool ui = false;
     unsigned long long maxPayload = defaultMaxPayload;
     for (int i = 1; i < argc; ++i)
