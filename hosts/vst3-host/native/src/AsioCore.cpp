@@ -1,6 +1,7 @@
 #include "AsioCore.h"
 
 #include "Json.h"
+#include "Paths.h"
 #include "SessionStorage.h"
 
 #include <algorithm>
@@ -388,9 +389,9 @@ namespace soundor::vst3host
         writeFileAtomically(path, payload);
     }
 
-    AudioSettings resolve(const Restore& request, const Saved& saved)
+    AudioSettings resolve(const Restore& request, const Saved& saved, int defaultFrames)
     {
-        AudioSettings result { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        AudioSettings result { .driver = {}, .frames = defaultFrames };
         if (const auto* stored = std::get_if<AudioSettings>(&saved))
             result = *stored;
         if (request.driver.has_value())
@@ -421,10 +422,15 @@ namespace soundor::vst3host
 #endif
     }
 
-    std::filesystem::path defaultAsioSettingsPath()
+    std::filesystem::path asioSettingsPath(const std::filesystem::path& base, const std::string& bundle)
     {
-        const auto base = localSoundorDirectory();
-        return base.empty() ? base : base / "Centish" / "asio-v1.json";
+        auto path = toPath(bundle);
+        if (! path.has_filename())
+            path = path.parent_path();
+        const auto name = path.stem();
+        if (base.empty() || name.empty() || name == "." || name == "..")
+            return {};
+        return base / name / "asio-v1.json";
     }
 
     std::optional<double> totalLatencyMs(const StreamReport& report) noexcept

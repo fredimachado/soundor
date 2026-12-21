@@ -5,6 +5,7 @@ description: 'Builds the plugin for release: one production UI bundle, then ever
 
 ```sh
 soundor build [runtime] [--config <path>] [--out <dir>]
+soundor build --target standalone [--config <path>] [--out <dir>]
 soundor build <runtime> --debug [--config <path>] [--out <dir>]
 ```
 
@@ -12,12 +13,13 @@ soundor build <runtime> --debug [--config <path>] [--out <dir>]
 bundles the UI once (minified, tree-shaken), then runs each runtime's build
 with it.
 
-| Argument / option | What it does                                                                                      |
-| ----------------- | ------------------------------------------------------------------------------------------------- |
-| `runtime`         | Only this runtime: `soundor build web`. All of them without.                                      |
-| `--config <path>` | The config to use, instead of finding `soundor.config.ts`.                                        |
-| `--out <dir>`     | Where the output goes, from the current directory, instead of under `.soundor/`. Needs a runtime. |
-| `--debug`         | A [debug build](#debug-builds), for tests. Needs a runtime with DevTools.                         |
+| Argument / option     | What it does                                                                      |
+| --------------------- | --------------------------------------------------------------------------------- |
+| `runtime`             | Only this runtime: `soundor build web`. All of them without.                      |
+| `--config <path>`     | The config to use, instead of finding `soundor.config.ts`.                        |
+| `--out <dir>`         | Output directory, relative to the current directory. Specify a runtime or target. |
+| `--target standalone` | Package a Windows ASIO player from a release VST3.                                |
+| `--debug`             | A [debug build](#debug-builds), for tests. Needs a runtime with DevTools.         |
 
 ## What each runtime makes
 
@@ -28,6 +30,32 @@ with it.
   ([signing](/docs/vst3-runtime#signing-and-distributing-on-macos)).
 - **Web:** a static site in `.soundor/dist/web/`, with relative URLs, so it
   works from any path and in an iframe ([web runtime](/docs/web-runtime)).
+
+## Standalone player
+
+On Windows x64, run `soundor build --target standalone` in a project with
+`vst3Runtime()`. This opt-in target requires Visual Studio C++ tools, CMake
+3.25 or later, Ninja, and a plugin with a mono input and a stereo output.
+It builds the player from source and downloads pinned dependencies on first
+use. The plugin runs during the offline packaging check. Build trusted
+projects only.
+
+The CLI runs the VST3 release build in the project cache and packages that
+exact bundle with the player and notices. The app folder and ZIP appear in
+a new directory under `.soundor/dist/standalone/` or `--out`. Existing VST3
+releases stay in place. A regular `soundor build` still builds the configured
+runtimes without packaging the player.
+
+Extract the entire ZIP, install your interface's ASIO driver and open the
+executable. Choose a driver and channels on first use. Press Alt+Space and
+choose **Audio Settings** to change them later. The player recalls device
+settings by application name and plugin state and editor scaling by VST3
+class ID. The [standalone options](/docs/cli/config#standalone-player)
+control the file name, icon, toolbar and initial buffer size.
+
+These unsigned builds are for local testing. Before distribution, review
+the plugin and ASIO SDK terms, required notices and source obligations.
+Packaging does not sign the app or grant redistribution rights.
 
 ## Debug builds
 

@@ -1,22 +1,22 @@
 <#
 .SYNOPSIS
-    Launches Centish (or another mono-to-stereo VST3 bundle) through the opt-in
+    Launches a mono-to-stereo VST3 bundle through the opt-in
     Windows ASIO mode of soundor-vst3-host, restoring saved ASIO settings unless
     explicitly overridden on the command line.
 
 .EXAMPLE
-    .\Play-Centish.ps1
+    .\Play-Asio.ps1 -Plugin '.\Effect.vst3'
 
 .EXAMPLE
-    .\Play-Centish.ps1 -List
+    .\Play-Asio.ps1 -List
 
 .EXAMPLE
-    .\Play-Centish.ps1 -Driver 'AXE IO ASIO' -InputChannel 2 -Frames 64
+    .\Play-Asio.ps1 -Plugin '.\Effect.vst3' -Driver 'Example ASIO' -InputChannel 2 -Frames 64
 #>
 [CmdletBinding()]
 param(
     [string]$HostExe = (Join-Path $PSScriptRoot 'build\asio\bin\soundor-vst3-host.exe'),
-    [string]$Plugin = 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3',
+    [string]$Plugin,
     [string]$Driver,
     [Alias('Channel')]
     [int]$InputChannel,
@@ -42,6 +42,10 @@ if ($List) {
     exit $LASTEXITCODE
 }
 
+if ([string]::IsNullOrWhiteSpace($Plugin)) {
+    Write-Error 'Specify -Plugin <bundle.vst3> or -List.'
+    exit 1
+}
 if (-not (Test-Path -LiteralPath $Plugin)) {
     Write-Error "VST3 bundle not found: $Plugin"
     exit 1

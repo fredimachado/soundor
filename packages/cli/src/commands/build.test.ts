@@ -235,6 +235,72 @@ describe('runBuild', () => {
     ).resolves.toBe('beta:production\n');
   });
 
+  it('packages only the standalone provider and isolates its output', async () => {
+    await writeConfig(root, ['web', 'vst3'], {
+      standalone: {
+        name: 'Test Player',
+        toolbar: false,
+        audio: { backend: 'asio', bufferSize: 64 },
+      },
+    });
+    await runBuild({ cwd: root, target: 'standalone' });
+    expect(globalThis.__soundorBuildEvents).toEqual([
+      'gen:vst3:production',
+      'build:vst3:production',
+    ]);
+    const output = (dir: string) =>
+      readFile(join(root, dir, 'player.json'), 'utf8');
+    const settings = JSON.stringify({
+      name: 'Test Player',
+      toolbar: false,
+      audio: { backend: 'asio', bufferSize: 64 },
+    });
+    await expect(output('.soundor/dist/standalone')).resolves.toBe(settings);
+    await expect(output('.soundor/dist/vst3')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await runBuild({ cwd: root, target: 'standalone', out: 'custom output' });
+    await expect(output('custom output')).resolves.toBe(settings);
+    await runBuild({ cwd: root, runtime: 'vst3' });
+    await expect(output('.soundor/dist/vst3')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('rejects unsupported or debug packaging before generation', async () => {
+    await writeConfig(root, ['web']);
+    await expect(runBuild({ cwd: root, target: 'standalone' })).rejects.toThrow(
+      /supports --target/,
+    );
+    await expect(
+      runBuild({ cwd: root, target: 'standalone', debug: true }),
+    ).rejects.toThrow(/release build/);
+    await expect(runBuild({ cwd: root, target: 'unknown' })).rejects.toThrow(
+      /--target standalone/,
+    );
+    expect(globalThis.__soundorBuildEvents).toEqual([]);
+  });
+
+  it.each([
+    { name: '../escape' },
+    { name: 'NUL' },
+    { icon: 'logo.png' },
+    { toolbar: 'no' },
+    { audio: { bufferSize: 0 } },
+    { audio: { backend: 'unknown' } },
+    { unknown: true },
+  ])('rejects invalid standalone settings %j', async (standalone) => {
+    await writeConfig(root, ['vst3'], { standalone });
+    await expect(
+      runBuild({ cwd: root, target: 'standalone' }),
+    ).rejects.toMatchObject({
+      issues: [
+        expect.objectContaining({ path: expect.stringMatching(/^standalone/) }),
+      ],
+    });
+    expect(globalThis.__soundorBuildEvents).toEqual([]);
+  });
+
   it('builds only the named runtime', async () => {
     await writeConfig(root, ['alpha', 'beta']);
 
@@ -287,7 +353,12 @@ declare global {
 async function writeConfig(
   root: string,
   runtimeIds: readonly string[],
-  options: { fail?: string; devtools?: boolean; lib?: boolean } = {},
+  options: {
+    fail?: string;
+    devtools?: boolean;
+    lib?: boolean;
+    standalone?: object;
+  } = {},
 ): Promise<void> {
   // The project's Rust crate: the runtimes here only read its path.
   if (options.lib !== false) {
@@ -301,7 +372,7 @@ async function writeConfig(
 function runtime(id) {
   return {
     id,
-    ${options.devtools ? 'capabilities: { devtools: { inspector: true } },' : ''}
+    capabilities: { standalone: id === 'vst3', ${options.devtools ? 'devtools: { inspector: true },' : ''} },
     async gen(_config, ctx) {
       globalThis.__soundorBuildEvents.push('gen:' + id + ':' + ctx.mode);
       ctx.codegen.emit({ path: 'runtime.txt', contents: id + ':' + ctx.mode + '\\n' });
@@ -311,6 +382,8 @@ function runtime(id) {
       globalThis.__soundorBuildEvents.push('build:' + id + ':' + ctx.mode);
       if (id === ${JSON.stringify(options.fail)}) throw new Error('build failed for ' + id);
       globalThis.__soundorBuildUi = ctx.ui;
+      if (ctx.target === 'standalone')
+        await ctx.fs.write(ctx.paths.dist + '/player.json', JSON.stringify(_config.standalone));
       if ('native' in ctx) throw new Error('Obsolete Rust context');
       await ctx.fs.write(ctx.paths.dist + '/library.txt', ctx.lib.manifest);
       await ctx.fs.write(ctx.paths.dist + '/artifact.txt', id + ':' + ctx.mode + '\\n');
@@ -322,6 +395,7 @@ function runtime(id) {
 }
 
 export default defineSoundorConfig({
+  standalone: ${JSON.stringify(options.standalone)},
   runtimes: [${runtimeIds
     .map(
       (id) =>

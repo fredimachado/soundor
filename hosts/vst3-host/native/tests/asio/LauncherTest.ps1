@@ -83,7 +83,7 @@ try {
     New-Item -ItemType Directory -Path $localAppData -Force | Out-Null
     $env:LOCALAPPDATA = $localAppData
 
-    $fakeBundle = Join-Path $tempRoot 'FakeCentish.vst3'
+    $fakeBundle = Join-Path $tempRoot 'TestEffect.vst3'
     New-Item -ItemType Directory -Path $fakeBundle -Force | Out-Null
 
     $stubPath = Join-Path $tempRoot 'stub-host.ps1'
@@ -114,8 +114,8 @@ exit ([int]$env:SOUNDOR_STUB_EXIT)
     Assert-Args -CaseName 'frames-only' -Expected @('--asio-settings', $fakeBundle, '--frames', '64') -ExpectedExit 0 `
         -LauncherArgs @('-HostExe', $stubPath, '-Plugin', $fakeBundle, '-Frames', '64')
 
-    Assert-Args -CaseName 'all-overrides' -Expected @('--asio-settings', $fakeBundle, '--driver', 'AXE IO ASIO', '--input', '2', '--frames', '128') -ExpectedExit 0 `
-        -LauncherArgs @('-HostExe', $stubPath, '-Plugin', $fakeBundle, '-Driver', 'AXE IO ASIO', '-InputChannel', '2', '-Frames', '128')
+    Assert-Args -CaseName 'all-overrides' -Expected @('--asio-settings', $fakeBundle, '--driver', 'Example ASIO', '--input', '2', '--frames', '128') -ExpectedExit 0 `
+        -LauncherArgs @('-HostExe', $stubPath, '-Plugin', $fakeBundle, '-Driver', 'Example ASIO', '-InputChannel', '2', '-Frames', '128')
 
     # 3. -Channel alias forwards as --input.
     Assert-Args -CaseName 'channel-alias' -Expected @('--asio-settings', $fakeBundle, '--input', '3') -ExpectedExit 0 `

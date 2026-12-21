@@ -102,14 +102,14 @@ namespace
 
         // Valid --asio
         {
-            const std::array<std::string_view, 5> args { "--asio", "D:/code/Centish/.soundor/dist/vst3/Centish.vst3",
-                                                         "AXE IO ASIO", "2", "128" };
+            const std::array<std::string_view, 5> args { "--asio", "D:/plugins/Example.vst3", "Example ASIO", "2",
+                                                         "128" };
             const Request req = parseAsio(args);
             CHECK(std::holds_alternative<Play>(req));
             if (const auto* play = std::get_if<Play>(&req))
             {
-                CHECK(play->bundle == "D:/code/Centish/.soundor/dist/vst3/Centish.vst3");
-                CHECK(play->driver == "AXE IO ASIO");
+                CHECK(play->bundle == "D:/plugins/Example.vst3");
+                CHECK(play->driver == "Example ASIO");
                 CHECK(play->input == 2);
                 CHECK(play->frames == 128);
                 CHECK(play->toolbar);
@@ -194,12 +194,12 @@ namespace
     {
         const std::vector<AsioDeviceDescriptor> devices {
             { .index = 0,
-              .name = "AXE IO ASIO",
+              .name = "Example ASIO",
               .isAsio = false,
               .maxInputChannels = 4,
               .maxOutputChannels = 4 }, // Wrong backend (e.g. WASAPI) with same name
             { .index = 1,
-              .name = "AXE IO ASIO",
+              .name = "Example ASIO",
               .isAsio = true,
               .maxInputChannels = 2,
               .maxOutputChannels = 2 }, // Valid ASIO device
@@ -243,9 +243,9 @@ namespace
 
         // Selects exact ASIO device, ignoring non-ASIO device with same name
         {
-            const auto selected = selectAsioDevice(devices, "AXE IO ASIO", 2);
+            const auto selected = selectAsioDevice(devices, "Example ASIO", 2);
             CHECK(selected.index == 1);
-            CHECK(selected.name == "AXE IO ASIO");
+            CHECK(selected.name == "Example ASIO");
             CHECK(selected.inputChannelCount == 2);
             CHECK(selected.outputChannelCount == 2);
             CHECK(selected.inputChannelIndex == 1);
@@ -271,7 +271,7 @@ namespace
 
         // Reject out-of-bounds input channel (input=2 on 1-input device, input=0)
         CHECK(throws<std::runtime_error>([&] { (void)selectAsioDevice(devices, "MonoIn ASIO", 2); }));
-        CHECK(throws<std::invalid_argument>([&] { (void)selectAsioDevice(devices, "AXE IO ASIO", 0); }));
+        CHECK(throws<std::invalid_argument>([&] { (void)selectAsioDevice(devices, "Example ASIO", 0); }));
 
         // Reject insufficient output channels (< 2)
         CHECK(throws<std::runtime_error>([&] { (void)selectAsioDevice(devices, "MonoOut ASIO", 1); }));
@@ -293,12 +293,12 @@ namespace
     {
         // Minimal --asio-settings <bundle>
         {
-            const std::array<std::string_view, 2> args { "--asio-settings", "D:/Centish.vst3" };
+            const std::array<std::string_view, 2> args { "--asio-settings", "D:/Example.vst3" };
             const Request req = parseAsio(args);
             CHECK(std::holds_alternative<Restore>(req));
             if (const auto* restore = std::get_if<Restore>(&req))
             {
-                CHECK(restore->bundle == "D:/Centish.vst3");
+                CHECK(restore->bundle == "D:/Example.vst3");
                 CHECK(! restore->driver.has_value());
                 CHECK(! restore->input.has_value());
                 CHECK(! restore->frames.has_value());
@@ -308,11 +308,11 @@ namespace
 
         // Full overrides in arbitrary order
         {
-            const std::array<std::string_view, 8> args { "--asio-settings", "D:/Centish.vst3", "--frames", "128",
-                                                         "--driver",        "AXE IO ASIO",     "--input",  "1" };
+            const std::array<std::string_view, 8> args { "--asio-settings", "D:/Example.vst3", "--frames", "128",
+                                                         "--driver",        "Example ASIO",    "--input",  "1" };
             const auto restore = std::get<Restore>(parseAsio(args));
-            CHECK(restore.bundle == "D:/Centish.vst3");
-            CHECK(restore.driver == std::optional<std::string>("AXE IO ASIO"));
+            CHECK(restore.bundle == "D:/Example.vst3");
+            CHECK(restore.driver == std::optional<std::string>("Example ASIO"));
             CHECK(restore.input == std::optional<int>(1));
             CHECK(restore.frames == std::optional<int>(128));
         }
@@ -339,7 +339,7 @@ namespace
         CHECK(throws<std::invalid_argument>(
             []
             {
-                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--Driver", "AXE" };
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--Driver", "Test" };
                 (void)parseAsio(args);
             }));
         CHECK(throws<std::invalid_argument>(
@@ -395,20 +395,22 @@ namespace
                 (void)parseAsio(args);
             }));
 
-        // Resolve precedence: explicit overrides > saved settings > defaults (AXE IO ASIO, 2, 1, 128)
+        // Resolve precedence: explicit overrides > saved settings > first-run defaults
         {
             const Restore bare {
                 .bundle = "a.vst3", .driver = std::nullopt, .input = std::nullopt, .frames = std::nullopt
             };
             const AudioSettings fromMissing = resolve(bare, Missing {});
-            CHECK(fromMissing.driver == "AXE IO ASIO");
-            CHECK(fromMissing.input == 2);
+            CHECK(fromMissing.driver.empty());
+            CHECK(fromMissing.input == 1);
+            CHECK(resolve(bare, Missing {}, 256).frames == 256);
             CHECK(fromMissing.firstOutput == 1);
             CHECK(fromMissing.frames == 128);
 
-            const AudioSettings saved { .driver = "Focusrite ASIO", .input = 1, .firstOutput = 3, .frames = 64 };
+            const AudioSettings saved { .driver = "Other ASIO", .input = 1, .firstOutput = 3, .frames = 64 };
             const AudioSettings fromSaved = resolve(bare, Saved { saved });
-            CHECK(fromSaved.driver == "Focusrite ASIO");
+            CHECK(resolve(bare, Saved { saved }, 256).frames == 64);
+            CHECK(fromSaved.driver == "Other ASIO");
             CHECK(fromSaved.input == 1);
             CHECK(fromSaved.firstOutput == 3);
             CHECK(fromSaved.frames == 64);
@@ -418,25 +420,25 @@ namespace
                 .bundle = "a.vst3", .driver = std::nullopt, .input = std::nullopt, .frames = 128
             };
             const AudioSettings overridden = resolve(framesOverride, Saved { saved });
-            CHECK(overridden.driver == "Focusrite ASIO");
+            CHECK(overridden.driver == "Other ASIO");
             CHECK(overridden.input == 1);
             CHECK(overridden.firstOutput == 3);
             CHECK(overridden.frames == 128);
 
             // Independent driver/input overrides over saved
             const Restore driverInput {
-                .bundle = "a.vst3", .driver = "AXE IO ASIO", .input = 2, .frames = std::nullopt
+                .bundle = "a.vst3", .driver = "Example ASIO", .input = 2, .frames = std::nullopt
             };
             const AudioSettings partial = resolve(driverInput, Saved { saved });
-            CHECK(partial.driver == "AXE IO ASIO");
+            CHECK(partial.driver == "Example ASIO");
             CHECK(partial.input == 2);
             CHECK(partial.firstOutput == 3);
             CHECK(partial.frames == 64);
 
             // Invalid saved falls back to defaults plus explicit overrides
             const AudioSettings fromInvalid = resolve(framesOverride, Invalid { .error = "corrupt" });
-            CHECK(fromInvalid.driver == "AXE IO ASIO");
-            CHECK(fromInvalid.input == 2);
+            CHECK(fromInvalid.driver.empty());
+            CHECK(fromInvalid.input == 1);
             CHECK(fromInvalid.firstOutput == 1);
             CHECK(fromInvalid.frames == 128);
         }
@@ -445,7 +447,7 @@ namespace
     void testOutputSelectors()
     {
         const AsioDeviceDescriptor sixOut {
-            .index = 0, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6
+            .index = 0, .name = "Example ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6
         };
         CHECK((outputSelectors(sixOut, 1) == std::array<int, 2> { 0, 1 }));
         CHECK((outputSelectors(sixOut, 3) == std::array<int, 2> { 2, 3 }));
@@ -648,20 +650,24 @@ namespace
 #if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
         testToolbar(root / "zoom");
 #endif
-        const auto file = root / "Centish" / "asio-v1.json";
+        const auto file = asioSettingsPath(root, "plugins/Effect.vst3");
+        CHECK(file == root / "Effect" / "asio-v1.json");
+        CHECK(file == asioSettingsPath(root, "elsewhere/Effect.vst3/"));
+        CHECK(file != asioSettingsPath(root, "plugins/Other.vst3"));
+        CHECK(asioSettingsPath({}, "plugins/Effect.vst3").empty());
 
         // Missing file returns Missing
         CHECK(std::holds_alternative<Missing>(readSettings(file)));
 
         // Roundtrip save & load (including UTF-8 driver name)
-        const AudioSettings first { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+        const AudioSettings first { .driver = "Example ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
         saveSettings(file, first);
         {
             const Saved loaded = readSettings(file);
             CHECK(std::holds_alternative<AudioSettings>(loaded));
             if (const auto* s = std::get_if<AudioSettings>(&loaded))
             {
-                CHECK(s->driver == "AXE IO ASIO");
+                CHECK(s->driver == "Example ASIO");
                 CHECK(s->input == 2);
                 CHECK(s->firstOutput == 3);
                 CHECK(s->frames == 64);
@@ -1226,7 +1232,7 @@ namespace
     {
         std::vector<AsioDeviceDescriptor> devices {
             AsioDeviceDescriptor {
-                .index = 1, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6 },
+                .index = 1, .name = "Example ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6 },
             AsioDeviceDescriptor {
                 .index = 2, .name = "Backup ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 2 },
         };
@@ -1731,7 +1737,7 @@ namespace
 
     void testSessionShutdown()
     {
-        const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        const AudioSettings initial { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
         for (int scenario = 0; scenario < 4; ++scenario)
         {
             FakeAsioEnv env;
@@ -1768,7 +1774,7 @@ namespace
 
     void testRestart()
     {
-        const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        const AudioSettings initial { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
 
         // 1. Active callback held through stop uses deterministic drain-entry notification (no yield/sleep guessing).
         {
@@ -1856,7 +1862,7 @@ namespace
             // Change device index on refresh (stale index check) and switch to 64 frames, outputs 3-4.
             env.devices[0].index = 9;
             env.openDriverFrames = 64;
-            const AudioSettings updated { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+            const AudioSettings updated { .driver = "Example ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
             controller.apply(updated);
             CHECK(env.lastOpenedIndex == 9);
             CHECK((env.lastOutputSelectors == std::array<int, 2> { 2, 3 }));
@@ -1871,7 +1877,7 @@ namespace
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
             // Switch output pair only (same rate and frames) -> plugin must NOT reconfigure.
-            const AudioSettings pairOnly { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 5, .frames = 64 };
+            const AudioSettings pairOnly { .driver = "Example ASIO", .input = 2, .firstOutput = 5, .frames = 64 };
             controller.apply(pairOnly);
             CHECK((env.lastOutputSelectors == std::array<int, 2> { 4, 5 }));
             CHECK(env.pluginConfigureCalls == 1);
@@ -1896,7 +1902,7 @@ namespace
                 // Nested apply and panel must be ignored.
                 controllerPtr->apply(
                     AudioSettings { .driver = "Backup ASIO", .input = 1, .firstOutput = 1, .frames = 64 });
-                controllerPtr->panel("AXE IO ASIO");
+                controllerPtr->panel("Example ASIO");
                 // Nested 6-second ticks during modal panel must NOT trigger stall teardown.
                 e.nowMs += 6000;
                 controllerPtr->tick();
@@ -1910,7 +1916,7 @@ namespace
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
             const int opensBefore = env.openCalls;
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(nestedWasBusy);
             CHECK(! controller.busy());
             CHECK(env.panelCalls == 1);
@@ -1942,7 +1948,7 @@ namespace
             controller.tick();
 
             const int opensBefore = env.openCalls;
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(controller.exitRequested());
             CHECK(env.openCalls == opensBefore);
             controller.shutdown();
@@ -1966,7 +1972,7 @@ namespace
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
             // Panel-triggered reopen counts as the one automatic recovery attempt.
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(std::holds_alternative<Starting>(controller.playback()));
             CHECK(env.openCalls == 2);
             CHECK(controller.report().has_value());
@@ -2014,7 +2020,7 @@ namespace
         //    safe close/shutdown while Starting remains permitted.
         {
             FakeAsioEnv env;
-            const AudioSettings configB { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+            const AudioSettings configB { .driver = "Example ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
             const AudioSettings configC { .driver = "Backup ASIO", .input = 1, .firstOutput = 1, .frames = 256 };
             AsioSessionController controller(env.makeHooks(false));
             controller.apply(initial);
@@ -2113,7 +2119,7 @@ namespace
         {
             // Switching from Playing A -> Starting B: B gets 1 good block, then nowMs injects generation bump.
             FakeAsioEnv env;
-            const AudioSettings configB { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+            const AudioSettings configB { .driver = "Example ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
             AsioSessionController controller(env.makeHooks(true));
             controller.apply(initial);
             env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
@@ -2192,7 +2198,7 @@ namespace
             controller.tick();
 
             const int rateBeforePanel = env.queryLiveRateCalls;
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(rateCallsDuringPanel == 0);
             CHECK(activeCallsDuringPanel == 0);
             CHECK(env.queryLiveRateCalls - rateBeforePanel == 1);
@@ -2226,7 +2232,7 @@ namespace
             env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
             controller.tick();
 
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(busyDuringRateQuery);
             CHECK(stopsInsideQuery == 0);
             CHECK(opensInsideQuery == 0);
@@ -2257,7 +2263,7 @@ namespace
             env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
             controller.tick();
 
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(busyDuringRateQuery);
             CHECK(stopsInsideQuery == 0);
             CHECK(controller.exitRequested());
@@ -2302,7 +2308,7 @@ namespace
             controller.tick();
             CHECK(env.saveCalls == 1);
 
-            controller.apply(AudioSettings { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 64 });
+            controller.apply(AudioSettings { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 64 });
             CHECK(controller.exitRequested());
             CHECK(env.startCalls == 1);
             CHECK(env.openCalls == 2); // no rollback
@@ -2361,7 +2367,7 @@ namespace
             controller.tick();
             CHECK(std::holds_alternative<Playing>(controller.playback()));
 
-            const AudioSettings next { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 64 };
+            const AudioSettings next { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 64 };
             controller.apply(next);
             CHECK(std::holds_alternative<Starting>(controller.playback()));
             CHECK(env.openCalls == 2);
@@ -2374,7 +2380,7 @@ namespace
 
     void testRecovery()
     {
-        const AudioSettings good { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        const AudioSettings good { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
         const AudioSettings candidate { .driver = "Backup ASIO", .input = 1, .firstOutput = 1, .frames = 64 };
 
         // 1. Invalid draft while Playing is rejected from cache without disrupting active audio.
@@ -2520,7 +2526,7 @@ namespace
             env.failOpen = false;
             env.openPreserved = false;
             controller.apply(good);
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             controller.tick();
             controller.requestClose();
             controller.shutdown();
@@ -2620,7 +2626,7 @@ namespace
 
             // Hardware reconnects; Retry must re-enumerate instead of reusing cached empty list.
             env.devices.push_back(AsioDeviceDescriptor {
-                .index = 4, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6 });
+                .index = 4, .name = "Example ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6 });
             controller.apply(good);
             CHECK(std::holds_alternative<Starting>(controller.playback()));
             CHECK(env.refreshCalls == 2);
@@ -2635,7 +2641,7 @@ namespace
         {
             FakeAsioEnv env;
             AsioSessionController controller(env.makeHooks(false));
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(env.panelCalls == 0);
             CHECK(! controller.lastPanelError().empty());
 
@@ -2647,7 +2653,7 @@ namespace
             CHECK(! controller.lastPanelError().empty());
 
             env.failPanel = true;
-            controller.panel("AXE IO ASIO");
+            controller.panel("Example ASIO");
             CHECK(env.panelCalls == 1);
             CHECK(! controller.lastPanelError().empty());
             CHECK(std::holds_alternative<Playing>(controller.playback()));
@@ -2872,8 +2878,8 @@ namespace
 
     void testCommit()
     {
-        const AudioSettings good { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
-        const AudioSettings next { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+        const AudioSettings good { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+        const AudioSettings next { .driver = "Example ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
 
         // 1. Restore / confirmed persistence: never saves on start, contention, rollback, invalidation, or repeat tick.
         {
@@ -2970,7 +2976,7 @@ namespace
     void testSettingsDialog()
     {
         const AsioDeviceDescriptor sixOut {
-            .index = 0, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6
+            .index = 0, .name = "Example ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6
         };
         const AsioDeviceDescriptor oddOut {
             .index = 1, .name = "Five Out ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 5
@@ -2990,7 +2996,7 @@ namespace
 
         // 2. Reject invalid output pair after switching from 6-output driver (5-6) to 2-output driver.
         const std::array<AsioDeviceDescriptor, 2> devs { sixOut, twoOut };
-        AudioSettings draft { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 5, .frames = 128 };
+        AudioSettings draft { .driver = "Example ASIO", .input = 2, .firstOutput = 5, .frames = 128 };
         CHECK(isDraftValid(draft, devs));
         draft.driver = "Stereo ASIO";
         CHECK(! isDraftValid(draft, devs));
@@ -3040,7 +3046,7 @@ namespace
                 {
                     actionsMidTransition = dialogActions(
                         *controllerPtr,
-                        AudioSettings { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 });
+                        AudioSettings { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 });
                 }
             };
 
@@ -3050,7 +3056,7 @@ namespace
             // Idle before launch (e.g. invalid settings recovery): Retry enabled, Apply disabled until device list
             // is refreshed, Cancel enabled (startup cancel leaves Idle).
             controller.setIdleError("invalid saved file");
-            const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+            const AudioSettings initial { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
             const DialogActions idleActions = dialogActions(controller, initial);
             CHECK(! idleActions.canApply);
             CHECK(idleActions.canRetry);
@@ -3106,7 +3112,7 @@ namespace
         //    DialogBox failure latches exit, confirmed Playing dismissal does not exit, and ordinary
         //    owned settings Cancel does not exit.
         {
-            const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+            const AudioSettings initial { .driver = "Example ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
 
             // 5a: Ownerless Cancel while Starting latches exit and blocks later confirmation/save.
             {

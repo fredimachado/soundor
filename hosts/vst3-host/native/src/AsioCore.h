@@ -26,7 +26,7 @@ namespace soundor::vst3host
     struct AudioSettings
     {
         std::string driver;
-        int input = 2;
+        int input = 1;
         int firstOutput = 1;
         int frames = 128;
 
@@ -71,13 +71,13 @@ namespace soundor::vst3host
     Request parseAsio(std::span<const std::string_view> args);
     int runAsio(const Request& request);
     int checkStandalonePlugin(const std::string& bundle);
-    int runStandalone(const std::string& bundle, const std::filesystem::path& settingsPath, bool toolbar);
+    int runStandalone(const Restore& request, int defaultFrames = 128);
 
     Saved readSettings(const std::filesystem::path& path);
     void saveSettings(const std::filesystem::path& path, const AudioSettings& settings);
-    AudioSettings resolve(const Restore& request, const Saved& saved);
+    AudioSettings resolve(const Restore& request, const Saved& saved, int defaultFrames = 128);
     std::filesystem::path localSoundorDirectory();
-    std::filesystem::path defaultAsioSettingsPath();
+    std::filesystem::path asioSettingsPath(const std::filesystem::path& base, const std::string& bundle);
 
     struct AsioDeviceDescriptor
     {

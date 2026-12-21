@@ -46,9 +46,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int)
                                      + "\nExtract the entire ZIP and keep the .vst3 folder beside the application.");
         if (check)
             return checkStandalonePlugin(bundle);
-        const auto base = localSoundorDirectory();
-        const auto settings = base.empty() ? base : base / path.stem() / "asio-v1.json";
-        return runStandalone(bundle, settings, option != L"--no-toolbar");
+        Restore request {};
+        request.bundle = bundle;
+        request.toolbar = SOUNDOR_STANDALONE_TOOLBAR != 0 && option != L"--no-toolbar";
+        return runStandalone(request, SOUNDOR_STANDALONE_FRAMES);
     }
     catch (const std::exception& error)
     {

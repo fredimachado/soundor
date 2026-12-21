@@ -38,7 +38,7 @@ if(WIN32)
     add_test(
       NAME soundor_vst3_host_launcher_test
       COMMAND "${SOUNDOR_PWSH}" -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/asio/LauncherTest.ps1"
-              -LauncherPath "${CMAKE_SOURCE_DIR}/Play-Centish.ps1")
+              -LauncherPath "${CMAKE_SOURCE_DIR}/Play-Asio.ps1")
   endif()
 endif()
 

@@ -180,6 +180,8 @@ export interface LifecycleContext<Options extends object = object> {
   readonly phase: RuntimePhase;
   /** Mode: `'debug'` by default; `'production'` for a release build. */
   readonly mode: RuntimeMode;
+  /** Only present for an explicitly requested standalone build. */
+  readonly target?: 'standalone';
   /** The declarative config entry that selected this runtime. */
   readonly runtimeConfig: RuntimeConfig;
   /** Typed view of `runtimeConfig.options` (the runtime-owned bag). */

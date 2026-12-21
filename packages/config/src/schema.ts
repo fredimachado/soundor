@@ -129,7 +129,32 @@ const signingSchema = z.strictObject({
     .optional(),
 });
 
+const standaloneSchema = z.strictObject({
+  name: text
+    .regex(/^[^<>:"/\\|?*;]+$/u, 'expected a Windows file name')
+    .refine(
+      (name) => Array.from(name).every((ch) => ch.charCodeAt(0) >= 32),
+      'unexpected control character',
+    )
+    .refine(
+      (name) =>
+        !name.endsWith('.') &&
+        !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])([.]|$)/i.test(name),
+      'expected a usable Windows application name',
+    )
+    .optional(),
+  icon: text.regex(/[.]ico$/i, 'expected an .ico file').optional(),
+  toolbar: z.boolean().optional(),
+  audio: z
+    .strictObject({
+      backend: z.literal('asio').optional(),
+      bufferSize: z.number().int().min(16).max(16384).optional(),
+    })
+    .optional(),
+});
+
 const soundorConfigSchema = z.strictObject({
+  standalone: standaloneSchema.optional(),
   plugin: pluginSchema,
   audio: audioSchema.optional(),
   midi: z
@@ -519,6 +544,7 @@ function normalize(
       version: data.plugin.version,
     },
     midi: { ...data.midi },
+    ...(data.standalone === undefined ? {} : { standalone: data.standalone }),
     ...(data.userPresets === undefined
       ? {}
       : {

@@ -191,6 +191,8 @@ export interface SoundorConfig<
   P extends ParameterDeclarations = ParameterDeclarations,
 > {
   plugin: PluginIdentity;
+  /** Options applied only by soundor build --target standalone. */
+  standalone?: StandaloneConfig;
   /** Factory presets, in the order the plugin lists them. */
   presets?: readonly FactoryPresetDeclaration[];
   /** The user's preset files. */
@@ -234,6 +236,21 @@ export interface UserPresetsConfig {
   extension?: string;
 }
 
+/** Windows x64 standalone packaging. All settings are optional. */
+export interface StandaloneConfig {
+  /** Windows file name without an extension. Defaults to the VST3 bundle name. */
+  name?: string;
+  /** Windows .ico file, relative to the config file. */
+  icon?: string;
+  /** Show the monitor toolbar. Defaults to true. */
+  toolbar?: boolean;
+  audio?: {
+    backend?: 'asio';
+    /** Requested frames on first run. Confirmed user settings take precedence. */
+    bufferSize?: number;
+  };
+}
+
 /**
  * A validated config, every field decided: what `parseConfig` returns and
  * what runtimes receive. The schema's parameters, groups and state are at
@@ -244,6 +261,7 @@ export interface ResolvedSoundorConfig {
   /** `schema.version`: 1 unless the config says otherwise. */
   schemaVersion: number;
   plugin: PluginIdentity;
+  standalone?: StandaloneConfig;
   /** Factory presets, complete over what presets carry, in order. */
   presets?: readonly ResolvedFactoryPreset[];
   /** The user's preset files, when the config declares them; runtimes take `.preset.json` without. */

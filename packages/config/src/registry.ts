@@ -61,6 +61,7 @@ export interface DispatchContextInput {
   session?: LifecycleContext['session'];
   /** Defaults to `'debug'`; the build command passes `'production'`. */
   mode?: RuntimeMode;
+  target?: LifecycleContext['target'];
   signal?: AbortSignal;
   /** The environment signing is resolved against; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
@@ -82,6 +83,7 @@ export async function runPhase(
   const ctx: LifecycleContext = {
     phase,
     mode: input.mode ?? 'debug',
+    ...(phase === 'build' && input.target ? { target: input.target } : {}),
     runtimeConfig: resolved.config,
     options: resolved.config.options ?? {},
     paths: input.paths,

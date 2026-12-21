@@ -30,6 +30,7 @@ export interface RunBuildOptions {
   cwd?: string;
   configPath?: string;
   runtime?: string;
+  target?: string;
   /** A Debug build with DevTools, for tests, instead of a release. */
   debug?: boolean;
   /** Where the output goes, from `cwd`, instead of `.soundor/`. */
@@ -72,7 +73,19 @@ export async function runBuild(
   const configPath = resolveConfigPath(cwd, options.configPath);
   const root = rootFromConfigPath(configPath);
   const debug = options.debug === true;
-  if (options.runtime === undefined && (debug || options.out !== undefined))
+  const target = options.target;
+  if (target !== undefined && target !== 'standalone')
+    throw new ConfigError('validation', 'Expected --target standalone');
+  if (target && debug)
+    throw new ConfigError(
+      'validation',
+      '--target standalone requires a release build',
+    );
+  if (
+    !target &&
+    options.runtime === undefined &&
+    (debug || options.out !== undefined)
+  )
     throw new ConfigError(
       'validation',
       `${debug ? '--debug' : '--out'} needs a runtime: soundor build vst3 ${debug ? '--debug' : '--out <dir>'}`,
@@ -90,9 +103,21 @@ export async function runBuild(
   const mode = debug ? 'debug' : 'production';
   // Every runtime is resolved, and its compatibility checked, before anything
   // is generated or bundled.
-  const resolvedRuntimes = (
+  let resolvedRuntimes = (
     options.runtime ? [options.runtime] : config.runtimes.map(({ id }) => id)
   ).map((id) => resolveRuntime(config, id));
+  if (target) {
+    resolvedRuntimes = resolvedRuntimes.filter(
+      ({ runtime }) => runtime.capabilities?.standalone === true,
+    );
+    if (resolvedRuntimes.length !== 1)
+      throw new ConfigError(
+        'validation',
+        resolvedRuntimes.length
+          ? 'Select one runtime for --target standalone'
+          : 'No selected runtime supports --target standalone. Configure vst3Runtime() with standalone support.',
+      );
+  }
   const runtimeIds = resolvedRuntimes.map((resolved) => resolved.config.id);
 
   await runGen({ cwd, configPath, mode, runtimeIds });
@@ -129,15 +154,15 @@ export async function runBuild(
         runtimeId: runtimeEntry.id,
       });
       // Never beside a release: a build with DevTools is not for shipping.
-      const dist =
-        options.out === undefined
-          ? debug
-            ? resolve(root, '.soundor', 'debug', runtimeEntry.id)
-            : paths.dist
-          : resolve(cwd, options.out);
+      let dist = paths.dist;
+      if (options.out !== undefined) dist = resolve(cwd, options.out);
+      else if (debug)
+        dist = resolve(root, '.soundor', 'debug', runtimeEntry.id);
+      else if (target) dist = resolve(root, '.soundor', 'dist', target);
 
       await runPhase(resolved, 'build', config, {
         paths: { ...paths, dist },
+        ...(target ? { target } : {}),
         fs,
         logger: logger.child(runtimeEntry.id),
         codegen: createCodegenSink(),
@@ -173,6 +198,10 @@ export const buildCommand = defineCommand({
       description: 'Runtime to build (builds all if omitted)',
       required: false,
     },
+    target: {
+      type: 'string',
+      description: 'Package a standalone desktop player (--target standalone)',
+    },
     config: {
       type: 'string',
       description: 'Path to soundor.config.ts',
@@ -185,16 +214,18 @@ export const buildCommand = defineCommand({
     out: {
       type: 'string',
       description:
-        'Where the output goes, instead of .soundor/ (needs a runtime)',
+        'Where the output goes, instead of .soundor/ (needs a runtime or target)',
     },
   },
   async run({ args }) {
     const runtime =
       typeof args['runtime'] === 'string' ? args['runtime'] : undefined;
-    const target = runtime ?? 'all runtimes';
-    console.info(`Building: ${target}`);
+    const target =
+      typeof args['target'] === 'string' ? args['target'] : undefined;
+    console.info(`Building: ${target ?? runtime ?? 'all runtimes'}`);
     const result = await runBuild({
       runtime,
+      target,
       configPath:
         typeof args['config'] === 'string' ? args['config'] : undefined,
       debug: args['debug'] === true,

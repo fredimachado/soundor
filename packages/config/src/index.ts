@@ -35,6 +35,7 @@ export type {
   ResolvedEditorConfig,
   RuntimeConfig,
   SigningConfig,
+  StandaloneConfig,
   ResolvedSoundorConfig,
   SchemaConfig,
   SoundorConfig,

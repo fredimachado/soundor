@@ -64,6 +64,13 @@ It cannot detect allocations inside a plugin DLL, the driver or other allocators
 
 ### Package a portable Windows app
 
+In a Soundor project with a mono-in, stereo-out release effect, run
+`soundor build --target standalone` to build and package the project directly.
+This target uses the VST3 runtime, stores intermediates in the project cache
+and writes a fresh folder and ZIP under `.soundor/dist/standalone`.
+The optional `standalone` configuration controls the application file name,
+icon, toolbar and first-run ASIO buffer size.
+
 From `hosts/vst3-host` in a Soundor checkout with the native build prerequisites
 above, pass a trusted release VST3 bundle and an optional Windows icon.
 
@@ -89,6 +96,12 @@ use the plugin class ID. Moving the folder preserves these preferences.
 - `--check` checks loading without showing the editor or starting audio.
   Exit code zero means the expected bus layout was activated.
 
+To test packaging with a trusted single-effect fixture, set
+`SOUNDOR_TEST_STANDALONE_VST3` to its absolute bundle path and run
+`pnpm exec vitest run --config vitest.native.config.ts tests/native/standalone.test.ts`
+from this package. The test extracts a renamed player and checks loading without
+opening audio hardware.
+
 The ZIP is an unsigned local test build. Before publication, test on a clean
 Windows machine, check the plugin's dependencies and notices, and address the
 [ASIO licensing requirements](#dependencies-and-licensing).
@@ -98,13 +111,13 @@ Windows machine, check the plugin's dependencies and notices, and address the
 Close other audio hosts first, then run from `hosts/vst3-host`:
 
 ```powershell
-.\Play-Centish.ps1
+.\Play-Asio.ps1 -Plugin 'D:\plugins\Effect.vst3'
 ```
 
-`Play-Centish.ps1` launches `--asio-settings`, restoring the last confirmed
-working ASIO settings from `%LOCALAPPDATA%\Soundor\Centish\asio-v1.json`
-(defaulting to `AXE IO ASIO`, input `2`, output pair `1-2`, and `128` frames
-when the file is missing). Explicit CLI flags (`-Driver`, `-InputChannel` /
+`Play-Asio.ps1` launches `--asio-settings`, restoring the last confirmed
+settings from `%LOCALAPPDATA%\Soundor\<bundle name>\asio-v1.json`.
+On first use, choose a driver in Audio Settings. The initial selection uses
+input 1, outputs 1–2 and 128 frames. Explicit flags (`-Driver`, `-InputChannel` /
 `-Channel`, `-Frames`) override only the fields you pass without clobbering
 other saved values.
 
@@ -112,17 +125,17 @@ List installed ASIO drivers or override individual fields (`-Plugin`,
 `-Driver`, `-InputChannel`, `-Frames`, `-HostExe`):
 
 ```powershell
-.\Play-Centish.ps1 -List
-.\Play-Centish.ps1 -Frames 64
-.\Play-Centish.ps1 -Driver 'AXE IO ASIO' -InputChannel 2 -Frames 64
+.\Play-Asio.ps1 -List
+.\Play-Asio.ps1 -Plugin 'D:\plugins\Effect.vst3' -Frames 64
+.\Play-Asio.ps1 -Plugin 'D:\plugins\Effect.vst3' -Driver 'Example ASIO' -InputChannel 2 -Frames 64
 ```
 
 Direct CLI invocations:
 
 ```powershell
 .\build\asio\bin\soundor-vst3-host.exe --asio-list
-.\build\asio\bin\soundor-vst3-host.exe --asio-settings 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' [--driver 'AXE IO ASIO'] [--input 2] [--frames 128] [--no-toolbar]
-.\build\asio\bin\soundor-vst3-host.exe --asio 'D:\code\Centish\.soundor\dist\vst3\Centish.vst3' 'AXE IO ASIO' 2 128 [--no-toolbar]
+.\build\asio\bin\soundor-vst3-host.exe --asio-settings 'D:\plugins\Effect.vst3' [--driver 'Example ASIO'] [--input 2] [--frames 128] [--no-toolbar]
+.\build\asio\bin\soundor-vst3-host.exe --asio 'D:\plugins\Effect.vst3' 'Example ASIO' 2 128 [--no-toolbar]
 ```
 
 ### Standalone toolbar
@@ -162,7 +175,7 @@ available from the window menu in both modes.
   latency separately.
 - **Retained plugin edits and persistence**: **Apply** reconfigures the same
   loaded plugin instance (retaining edits) and atomically writes
-  `%LOCALAPPDATA%\Soundor\Centish\asio-v1.json` only after a processed audio
+  `%LOCALAPPDATA%\Soundor\<bundle name>\asio-v1.json` only after a processed audio
   block is confirmed. **Cancel** discards draft changes and keeps audio
   playing. Positional `--asio` launches and `--asio-list` bypass persistence.
 - **Vendor ASIO Control Panel**: opens `ASIOControlPanel()` on the currently

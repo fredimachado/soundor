@@ -27,6 +27,8 @@ export interface DevToolsCapabilities {
 }
 
 export interface RuntimeCapabilities {
+  /** Can package a standalone player as a release build target. */
+  readonly standalone?: boolean;
   /** Declaration of support; each connected instance negotiates its own subset. */
   readonly devtools?: DevToolsCapabilities;
 }

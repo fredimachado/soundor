@@ -437,6 +437,35 @@ function run(
     );
 }
 
+/** Package one trusted release bundle. Keep the host package itself read-only. */
+export async function packageStandalone(options: {
+  bundle: string;
+  build: string;
+  out: string;
+  name?: string;
+  icon?: string;
+  toolbar?: boolean;
+  bufferSize?: number;
+}): Promise<void> {
+  const { env } = await buildEnvironment();
+  run(
+    'cmake',
+    [
+      `-DPLAYER_BUNDLE=${options.bundle}`,
+      `-DPLAYER_BUILD=${options.build}`,
+      `-DPLAYER_OUT=${options.out}`,
+      `-DPLAYER_NAME=${options.name ?? ''}`,
+      `-DPLAYER_ICON=${options.icon ?? ''}`,
+      `-DPLAYER_TOOLBAR=${options.toolbar === false ? 'OFF' : 'ON'}`,
+      `-DPLAYER_FRAMES=${options.bufferSize ?? 128}`,
+      '-P',
+      join(packageRoot, 'cmake', 'Standalone.cmake'),
+    ],
+    packageRoot,
+    env,
+  );
+}
+
 /** An incremental Release build of the executable alone. */
 export async function buildFromSource(
   root: string,

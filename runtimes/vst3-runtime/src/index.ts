@@ -12,7 +12,7 @@
 
 import { existsSync } from 'node:fs';
 import { readFile, mkdir, rm, writeFile } from 'node:fs/promises';
-import { join, win32 } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { engine, type NativeEngineArtifact } from '@soundor/engine';
@@ -35,6 +35,7 @@ import {
 } from '@soundor/runtime-sdk';
 import {
   launchHost,
+  packageStandalone,
   prepareHost,
   resolveHost,
   type Vst3Host,
@@ -487,14 +488,47 @@ async function vst3Build(
   deps: Vst3PhaseDeps = {},
 ): Promise<void> {
   const debug = ctx.mode === 'debug';
+  const standalone = ctx.target === 'standalone';
+  const player = config.standalone;
+  const icon =
+    standalone && player?.icon
+      ? resolve(ctx.paths.root, player.icon)
+      : undefined;
+  if (standalone) {
+    if (debug || machine(deps).target !== 'windows-x64')
+      throw new EnvError(
+        'The standalone ASIO player requires a Windows x64 release build.',
+      );
+    if (icon && !(deps.exists ?? existsSync)(icon))
+      throw new EnvError(`Standalone icon not found: ${icon}`);
+  }
   const bundle = await buildPlugin(
     config,
     ctx,
     debug
       ? { variant: 'debug', out: ctx.paths.dist, label: 'debug' }
-      : { variant: 'release', out: ctx.paths.dist, label: 'release' },
+      : {
+          variant: 'release',
+          out: standalone
+            ? join(ctx.paths.cache, 'standalone', 'plugin')
+            : ctx.paths.dist,
+          label: 'release',
+        },
     deps,
   );
+  if (standalone) {
+    ctx.signal.throwIfAborted();
+    await packageStandalone({
+      bundle,
+      build: join(ctx.paths.cache, 'standalone', 'host'),
+      out: ctx.paths.dist,
+      ...(player?.name && { name: player.name }),
+      ...(icon && { icon }),
+      toolbar: player?.toolbar ?? true,
+      bufferSize: player?.audio?.bufferSize ?? 128,
+    });
+    return;
+  }
   ctx.logger.info(
     `${debug ? 'Debug VST3 (with DevTools)' : 'VST3'} in ${bundle}. ${installHint(machine(deps).target)}`,
   );
@@ -988,6 +1022,7 @@ export const vst3Runtime = defineRuntime<Vst3Options>({
   id: RUNTIME_ID,
   // What the engine's DevTools bridge offers, in Debug builds.
   capabilities: {
+    standalone: true,
     devtools: {
       inspector: true,
       accessibility: true,

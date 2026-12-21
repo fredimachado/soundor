@@ -1063,17 +1063,17 @@ namespace soundor::vst3host
         return plugin.active() && plugin.mainInputChannels() == 1 && plugin.mainOutputChannels() == 2 ? 0 : 2;
     }
 
-    int runStandalone(const std::string& bundle, const std::filesystem::path& settingsPath, bool toolbar)
+    int runStandalone(const Restore& request, int defaultFrames)
     {
-        const auto saved = readSettings(settingsPath);
-        if (const auto* settings = std::get_if<AudioSettings>(&saved))
-            return runAsioSession(bundle, *settings, true, std::nullopt, toolbar, settingsPath);
-        // Never guess a driver on another machine.
-        const auto* invalid = std::get_if<Invalid>(&saved);
-        return runAsioSession(bundle, AudioSettings { .driver = {}, .input = 1 }, true,
-                              invalid ? invalid->error
-                                      : "Choose an ASIO driver, input and output pair, then select Apply.",
-                              toolbar, settingsPath);
+        const auto path = asioSettingsPath(localSoundorDirectory(), request.bundle);
+        const Saved saved = path.empty() ? Saved { Missing {} } : readSettings(path);
+        const auto initial = resolve(request, saved, defaultFrames);
+        std::optional<std::string> error;
+        if (const auto* invalid = std::get_if<Invalid>(&saved))
+            error = invalid->error;
+        else if (initial.driver.empty())
+            error = "Choose an ASIO driver, input and output pair, then select Apply.";
+        return runAsioSession(request.bundle, initial, true, std::move(error), request.toolbar, path);
     }
 
     int runAsio(const Request& request)
@@ -1088,15 +1088,8 @@ namespace soundor::vst3host
                 .firstOutput = 1,
                 .frames = play->frames,
             };
-            return runAsioSession(play->bundle, initial, false, std::nullopt, play->toolbar, defaultAsioSettingsPath());
+            return runAsioSession(play->bundle, initial, false, std::nullopt, play->toolbar, {});
         }
-        const auto& restore = std::get<Restore>(request);
-        const std::filesystem::path path = defaultAsioSettingsPath();
-        const Saved saved = path.empty() ? Saved { Missing {} } : readSettings(path);
-        const AudioSettings initial = resolve(restore, saved);
-        std::optional<std::string> invalidError;
-        if (const auto* inv = std::get_if<Invalid>(&saved))
-            invalidError = inv->error;
-        return runAsioSession(restore.bundle, initial, true, std::move(invalidError), restore.toolbar, path);
+        return runStandalone(std::get<Restore>(request));
     }
 } // namespace soundor::vst3host
