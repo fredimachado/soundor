@@ -45,6 +45,27 @@ it('resolves the schema: its version, parts and types', () => {
   expect(resolveConfig(base).schemaVersion).toBe(1);
 });
 
+it.each(['asio', 'coreaudio', 'alsa'])(
+  'keeps the standalone %s configuration',
+  (backend) => {
+    const standalone = {
+      icon: backend === 'coreaudio' ? 'app.icns' : 'app.ico',
+      audio: { backend, bufferSize: 64 },
+    };
+    expect(resolveConfig({ ...base, standalone }).standalone).toEqual(
+      standalone,
+    );
+  },
+);
+
+it('rejects unknown standalone backends and invalid icons', () => {
+  expect(
+    issues({
+      standalone: { audio: { backend: 'other' }, icon: 'app.txt' },
+    }).map((issue) => issue.split(':')[0]),
+  ).toEqual(['standalone.icon', 'standalone.audio.backend']);
+});
+
 it('takes an integer version from 1', () => {
   expect(issues({ schema: { version: 0 } })).toEqual([
     'schema.version: expected an integer from 1',

@@ -238,14 +238,15 @@ export interface UserPresetsConfig {
 
 /** Standalone packaging for the current OS. All settings are optional. */
 export interface StandaloneConfig {
-  /** Windows file name without an extension. Defaults to the VST3 bundle name. */
+  /** Application name without an extension. Defaults to the VST3 bundle name. */
   name?: string;
-  /** Windows .ico file, relative to the config file. */
+  /** Windows .ico or macOS .icns file, relative to the config file. */
   icon?: string;
   /** Show the monitor toolbar. Defaults to true. */
   toolbar?: boolean;
   audio?: {
-    backend?: 'asio';
+    /** Omit to use the current platform's native backend. */
+    backend?: 'asio' | 'coreaudio' | 'alsa';
     /** Requested frames on first run. Confirmed user settings take precedence. */
     bufferSize?: number;
   };

@@ -35,6 +35,36 @@ For live auditioning, select a WAV, MP3, or FLAC file in the host or call
 `host.setAudio({ file })` with its path. The file loops through the plugin
 while live audio is running and the transport is playing.
 
+## CoreAudio and ALSA live players
+
+On macOS or Linux, run `soundor build --target standalone` from a Soundor
+project. From this directory you can also package an existing trusted
+single-effect bundle with CMake 3.25+, Ninja and a C++20 compiler.
+
+```sh
+cmake -P cmake/Standalone.cmake "/path/to/My Effect.vst3"
+```
+
+On macOS you can pass a second argument with a path to an `.icns` file.
+The ad-hoc signed test app contains the VST3 under `Contents/PlugIns`.
+On Linux install ALSA and X11 development headers. Run the extracted
+executable beside its `plugins` directory with X11 or XWayland. Both
+packages contain notices and are written under `build/native-player/packages`.
+
+Select a duplex device, input channel or pair, stereo output pair and
+buffer size. Start at a low listening level. **Start audio** opens the
+stream at the device's default rate. On macOS grant microphone permission
+for capture. **Apply** restarts the stream. **Stop** releases it and
+**Refresh** rescans. The player saves routing after processing and saves
+the VST3 session on normal close, both by class ID.
+
+`--check` tests the bundled effect's mono and stereo routing offline.
+`--check-editor` opens and closes the editor without starting audio or
+loading user settings. To build the native tests use
+`-DSOUNDOR_NATIVE_PLAYER=ON -DSOUNDOR_VST3_HOST_BUILD_TESTS=ON`.
+The Linux ALSA test uses an isolated, clocked stereo device. Real devices are still
+needed to confirm latency, channel routing and permission prompts.
+
 ## Windows debug file player
 
 Run `soundor build --target standalone --debug` in a project with the VST3

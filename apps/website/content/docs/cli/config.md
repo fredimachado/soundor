@@ -636,21 +636,26 @@ standalone: {
   name: 'My Effect Live',
   icon: './assets/player.ico',
   toolbar: false,
-  audio: { backend: 'asio', bufferSize: 64 },
+  audio: { bufferSize: 64 },
 },
 ```
 
-- `name` sets the application folder, ZIP, executable and bundled VST3
-  file names. It defaults to the VST3 bundle name without its extension.
-  The window title still shows the plugin name and version. Use distinct
-  names for separate device settings.
-- `icon` is a Windows `.ico` path relative to the configuration file.
-- `toolbar` defaults to `true`. When hidden, the system menu and the
-  [editor action](/docs/api/host#standalone-audio-settings) remain available.
-- `audio.backend` currently supports only `'asio'`. `audio.bufferSize` is the
-  first requested buffer size in frames, from 16 to 16384, default 128.
-  The driver determines which values work. Confirmed user settings in
-  `%LOCALAPPDATA%\Soundor\<name>\asio-v1.json` take precedence.
+- `name` sets the player and ZIP name. It defaults to the VST3 bundle
+  name without its extension. The window title shows the plugin name
+  and version. Windows also uses the name for device settings.
+- `icon` is a Windows `.ico` or macOS `.icns` path relative to the
+  configuration file. Linux does not embed an icon.
+- `toolbar` defaults to `true`. When hidden on Windows, the system menu
+  and the [editor action](/docs/api/host#standalone-audio-settings) remain
+  available. macOS and Linux retain a settings button below the editor.
+- Omit `audio.backend` for automatic selection or require the current
+  system's backend, `'asio'`, `'coreaudio'` or `'alsa'`.
+- `audio.bufferSize` sets the first requested buffer size in frames,
+  from 16 to 16384, default 128. Saved settings take precedence.
+  The native players on macOS and Linux store routing and session
+  preferences by VST3 class ID under
+  `~/Library/Application Support/Soundor/standalone/` or
+  `$XDG_CONFIG_HOME/soundor/standalone/` (default `~/.config/soundor/standalone/`).
 
 ## User settings
 

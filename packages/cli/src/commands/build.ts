@@ -195,7 +195,7 @@ export const buildCommand = defineCommand({
     target: {
       type: 'string',
       description:
-        'Package a desktop player (ASIO, or file playback with --debug)',
+        'Package a desktop player (ASIO, CoreAudio or ALSA, Windows file playback with --debug)',
     },
     config: {
       type: 'string',

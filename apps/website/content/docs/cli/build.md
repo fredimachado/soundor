@@ -18,7 +18,7 @@ with it.
 | `runtime`             | Only this runtime: `soundor build web`. All of them without.                      |
 | `--config <path>`     | The config to use, instead of finding `soundor.config.ts`.                        |
 | `--out <dir>`         | Output directory, relative to the current directory. Specify a runtime or target. |
-| `--target standalone` | Windows ASIO player, or a file player with `--debug`.                             |
+| `--target standalone` | Native live player. On Windows, `--debug` builds a file player.                   |
 | `--debug`             | A [debug build](#debug-builds), for tests. Needs a runtime with DevTools.         |
 
 ## What each runtime makes
@@ -33,35 +33,45 @@ with it.
 
 ## Standalone player
 
-On Windows x64, run `soundor build --target standalone` in a project with
-`vst3Runtime()`. This opt-in target requires Visual Studio C++ tools, CMake
-3.25 or later, Ninja, and an effect whose main input and output each default
-to mono or stereo. Any combination of these two widths works.
-It builds the player from source and downloads pinned dependencies on first
-use. The plugin runs during the offline packaging check. Build trusted
-projects only.
+Run `soundor build --target standalone` in a project with `vst3Runtime()`.
+Build on the target OS with CMake 3.25 or newer, Ninja and a C++20 compiler.
+The player supports effects with one mono or stereo main bus in each
+direction. Build trusted projects only. Packaging runs the plugin.
 
-The CLI runs the VST3 release build in the project cache and packages that
-exact bundle with the player and notices. The app folder and ZIP appear in
-a new directory under `.soundor/dist/standalone/` or `--out`. Existing VST3
-releases stay in place. A regular `soundor build` still builds the configured
-runtimes without packaging the player.
+| Platform    | Audio     | Additional requirements                                          |
+| ----------- | --------- | ---------------------------------------------------------------- |
+| Windows x64 | ASIO      | Visual Studio C++ tools and an ASIO driver                       |
+| macOS       | CoreAudio | Xcode command line tools and microphone access for live input    |
+| Linux x64   | ALSA      | ALSA and X11 development headers, X11 or XWayland for the editor |
 
-Extract the entire ZIP, install your interface's ASIO driver and open the
-executable. On first use, choose a driver, a mono input or stereo pair and
-a stereo output pair. A single input feeds both sides of a stereo effect.
-With a pair, the player requests stereo input and averages left and right
-if the effect only accepts mono. Mono output plays on both speakers.
+The CLI builds the release VST3 in the project cache. Each build packages
+that bundle with the player and notices in a fresh directory under
+`.soundor/dist/standalone/` or `--out`. A regular `soundor build` still
+builds the configured runtimes without packaging the player.
 
-Press Alt+Space and
-choose **Audio Settings** to change them later. The player recalls device
-settings by application name and plugin state and editor scaling by VST3
-class ID. The [standalone options](/docs/cli/config#standalone-player)
-control the file name, icon, toolbar and initial buffer size.
+Extract the whole ZIP. On macOS open the app. On Linux run the executable
+beside the `plugins` directory. Choose one interface with at least one
+input and two outputs, a mono input or stereo pair and an output pair.
+Lower your monitor level before selecting **Start audio**. Use **Apply**
+after changing settings. **Stop** releases the device and **Refresh**
+rescans the device list. Reopen the panel with the settings button below
+the editor. The player uses the device's default sample rate. The buffer
+size controls the processing block and the device may use a different
+hardware period.
 
-These unsigned builds are for local testing. Before distribution, review
-the plugin and ASIO SDK terms, required notices and source obligations.
-Packaging does not sign the app or grant redistribution rights.
+A single input feeds both sides of a stereo effect. With a pair, the
+player requests stereo input and averages left and right if the effect
+only accepts mono. A mono output plays on both sides. Routing is saved
+after successful processing. Plugin state is saved on normal close.
+
+On Windows choose **Apply** in **Audio Settings**. Press Alt+Space to
+reopen the dialog. The ASIO player recalls device settings by application
+name and plugin state and editor scaling by VST3 class ID.
+
+The [standalone options](/docs/cli/config#standalone-player) control the
+file name, icon, toolbar and first buffer size. Use these builds for local
+testing. macOS apps are ad-hoc signed and not notarized. Before distribution,
+review signing, dependency terms, notices and source obligations.
 
 ### Debug file player
 

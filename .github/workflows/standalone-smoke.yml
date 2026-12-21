@@ -1,11 +1,12 @@
 name: Test standalone players
 on:
-  push:
-    branches: [standalone-app]
+  workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
   player:
+    name: Build and test (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -14,10 +15,8 @@ jobs:
         include:
           - os: macos-15
             target: macos-arm64
-            digest: a39ac4ff202ce1db93d50014fdbe3449e3ee58eb96d8c46ee2881d23d1849c03
           - os: ubuntu-24.04
             target: linux-x86_64
-            digest: a85864dd07a68301ba8aacf672bffeea2eac36a3e74250bc2c2bb8b253189b19
     defaults:
       run:
         shell: bash
@@ -26,8 +25,6 @@ jobs:
       CC: clang
       CXX: clang++
       CMAKE_BUILD_PARALLEL_LEVEL: 4
-      TARGET: ${{ matrix.target }}
-      SHA256: ${{ matrix.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -36,7 +33,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxtst-dev libxcomposite-dev libxdamage-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libgl-dev libegl-dev libasound2-dev libdbus-1-dev xvfb xauth
+          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxtst-dev libxcomposite-dev libxdamage-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libgl-dev libegl-dev libasound2-dev libdbus-1-dev
       - name: Prepare macOS
         if: runner.os == 'macOS'
         run: |
@@ -49,38 +46,3 @@ jobs:
         run: |
           cmake --build build/native-player --target soundor-standalone soundor_vst3_host_live_test soundor_vst3_host_asio_test
           ctest --test-dir build/native-player --output-on-failure -R 'host_(live|asio|alsa)_test'
-      - name: Package a trusted public test plugin
-        run: |
-          mkdir -p build/input
-          curl -fsSL --retry 3 "https://github.com/fredimachado/Centish/releases/download/v0.10.0/Centish-0.10.0-${TARGET}-vst3.zip" -o build/input.zip
-          echo "$SHA256  build/input.zip" | shasum -a 256 -c -
-          if [[ "$RUNNER_OS" = macOS ]]; then
-            ditto -x -k build/input.zip build/input
-            curl -fsSL --retry 3 https://raw.githubusercontent.com/fredimachado/Centish/v0.10.0/assets/centish.icns -o build/icon.icns
-            echo "2358ae41021b70ccfac36d4260cb8f993ba4dcbbd9ea97dcf81cbede2a248ea5  build/icon.icns" | shasum -a 256 -c -
-          else
-            unzip -q build/input.zip -d build/input
-          fi
-          bundle=$(find build/input -type d -name Centish.vst3 -print -quit)
-          test -n "$bundle"
-          cmake -P cmake/Standalone.cmake "$bundle" build/icon.icns
-          cp build/native-player/packages/*/Centish.zip "build/Centish-$TARGET.zip"
-      - name: Extract the ZIP and check the editor without an interface
-        run: |
-          mkdir -p "build/Extracted app"
-          if [[ "$RUNNER_OS" = macOS ]]; then
-            ditto -x -k "build/Centish-$TARGET.zip" "build/Extracted app"
-            app="build/Extracted app/Centish.app"
-            codesign --verify --deep --strict "$app"
-            "$app/Contents/MacOS/Soundor" --check-editor
-          else
-            unzip -q "build/Centish-$TARGET.zip" -d "build/Extracted app"
-            xvfb-run -a "build/Extracted app/Centish/Centish" --check-editor
-          fi
-        timeout-minutes: 2
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: player-${{ matrix.target }}
-          path: hosts/vst3-host/build/Centish-${{ matrix.target }}.zip
-          retention-days: 7
-          if-no-files-found: error

@@ -495,10 +495,23 @@ async function vst3Build(
       ? resolve(ctx.paths.root, player.icon)
       : undefined;
   if (standalone) {
-    if (debug && machine(deps).target !== 'windows-x64')
+    const target = machine(deps).target;
+    const backend = {
+      'windows-x64': 'asio',
+      'macos-universal': 'coreaudio',
+      'linux-x64': 'alsa',
+    }[target];
+    const requested = player?.audio?.backend;
+    if (!debug && requested && requested !== backend)
+      throw new EnvError(
+        `Standalone backend ${requested} is unavailable on ${target}. Use ${backend} or omit audio.backend.`,
+      );
+    if (debug && target !== 'windows-x64')
       throw new EnvError(
         'The standalone debug file player requires Windows x64.',
       );
+    if (icon && target === 'windows-x64' && !/\.ico$/i.test(icon))
+      throw new EnvError('A Windows standalone icon must be an .ico file.');
     if (icon && !(deps.exists ?? existsSync)(icon))
       throw new EnvError(`Standalone icon not found: ${icon}`);
   }

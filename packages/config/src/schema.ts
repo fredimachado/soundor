@@ -149,7 +149,7 @@ const standaloneSchema = z.strictObject({
   toolbar: z.boolean().optional(),
   audio: z
     .strictObject({
-      backend: z.literal('asio').optional(),
+      backend: z.enum(['asio', 'coreaudio', 'alsa']).optional(),
       bufferSize: z.number().int().min(16).max(16384).optional(),
     })
     .optional(),
