@@ -66,21 +66,24 @@ try
     {
         // The CTest environment supplies one named, hardware-free ALSA PCM.
         const std::filesystem::path file(argv[2]);
-        for (bool stereo : { false, true })
+        for (int periods : { 2, 3, 4 })
         {
-            AudioSettings saved {
-                .driver = "soundor_test", .input = stereo ? 1 : 2, .frames = 128, .stereoInput = stereo
-            };
+            const bool stereo = periods == 4;
+            AudioSettings saved { .driver = "soundor_test",
+                                  .input = stereo ? 1 : 2,
+                                  .frames = stereo ? 256 : 128,
+                                  .stereoInput = stereo,
+                                  .alsaPeriods = periods };
             saveSettings(file, saved);
             NativeAudio audio(plugin, file);
             audio.initialize();
-            for (int n = 0; n < 200 && ! audio.confirmed(); ++n)
+            for (int n = 0; n < 200 && audio.processedBlocks() < 64; ++n)
             {
                 audio.poll();
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             audio.stop();
-            require(audio.confirmed(), "ALSA test device did not process any audio");
+            require(audio.confirmed() && audio.processedBlocks() >= 64, "ALSA stream failed to sustain processing");
             require(std::get<AudioSettings>(readSettings(file)) == saved, "ALSA routing changed");
         }
         return 0;

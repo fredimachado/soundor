@@ -30,6 +30,7 @@ namespace soundor::vst3host
         int firstOutput = 1;
         int frames = 128;
         bool stereoInput = false;
+        int alsaPeriods = 3;
 
         bool operator==(const AudioSettings&) const = default;
     };

@@ -59,6 +59,12 @@ the editor. The player uses the device's default sample rate. The buffer
 size controls the processing block and the device may use a different
 hardware period.
 
+On Linux, **ALSA periods** requests two periods for lower latency, three
+by default, or four for more buffering. Select **Apply** after changing it.
+The player remembers the choice once audio runs. If buffer errors increase,
+try another period before increasing the processing block size. The reported
+I/O latency comes from the driver. It does not include the effect's latency.
+
 A single input feeds both sides of a stereo effect. With a pair, the
 player requests stereo input and averages left and right if the effect
 only accepts mono. A mono output plays on both sides. Routing is saved

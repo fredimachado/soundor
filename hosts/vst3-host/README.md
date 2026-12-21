@@ -37,6 +37,17 @@ while live audio is running and the transport is playing.
 
 ## CoreAudio and ALSA live players
 
+The Linux player asks PortAudio to prioritize its ALSA callback thread and
+can run with ordinary scheduling when permission is denied. It requests
+three periods by default. Choose two for the previous latency target or
+four for extra buffering, then apply. The device can negotiate a different
+buffer size. The VST3 still processes the selected number of frames.
+
+The panel counts callbacks with input and output buffer errors separately.
+Audio load estimates the fraction of real time used for processing. Skipped
+blocks count callbacks silenced while the plug-in was busy. Restarting the
+stream resets the counters.
+
 On macOS or Linux, run `soundor build --target standalone` from a Soundor
 project. From this directory you can also package an existing trusted
 single-effect bundle with CMake 3.25+, Ninja and a C++20 compiler.

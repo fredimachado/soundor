@@ -1,5 +1,12 @@
 name: Test standalone players
 on:
+  push:
+    paths:
+      - 'hosts/vst3-host/native/src/NativeAudio.*'
+      - 'hosts/vst3-host/native/src/NativePlayer.cpp'
+      - 'hosts/vst3-host/native/src/AsioCore.*'
+      - 'hosts/vst3-host/native/tests/asio/**'
+      - 'hosts/vst3-host/native/tests/fixtures/TestPcm.c'
   workflow_dispatch:
   workflow_call:
 permissions:

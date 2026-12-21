@@ -25,6 +25,7 @@ namespace soundor::vst3host
         void drawMonitor(float scale) override;
         void drawDevices() override;
         bool confirmed() const { return confirmed_; }
+        unsigned processedBlocks() const { return blocks_.load(); }
         void check();
 
     private:
@@ -71,7 +72,9 @@ namespace soundor::vst3host
         size_t inputCount_ = 0;
         size_t outputCount_ = 0;
         std::atomic<unsigned> blocks_ { 0 };
-        std::atomic<unsigned> overruns_ { 0 };
+        std::atomic<unsigned> inputErrors_ { 0 };
+        std::atomic<unsigned> outputErrors_ { 0 };
+        std::atomic<unsigned> skipped_ { 0 };
         std::atomic<bool> failed_ { false };
         unsigned lastBlocks_ = 0;
         std::chrono::steady_clock::time_point progress_;

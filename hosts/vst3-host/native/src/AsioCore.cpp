@@ -107,6 +107,8 @@ namespace soundor::vst3host
                 throw std::invalid_argument("firstOutput must be an odd positive stereo pair start");
             if (settings.frames < minAsioFrames || settings.frames > maxAsioFrames)
                 throw std::invalid_argument("frames is out of range");
+            if (settings.alsaPeriods < 2 || settings.alsaPeriods > 4)
+                throw std::invalid_argument("ALSA period count is out of range");
         }
 
         int parseStrictPositiveInt(std::string_view text, const char* name, int minValue, int maxValue)
@@ -342,7 +344,8 @@ namespace soundor::vst3host
         const auto& obj = parsed.asObject();
         // Existing v1 files contain a single input channel.
         const Json* stereo = parsed.find("stereoInput");
-        if (obj.size() != (stereo ? 6U : 5U) || (stereo && ! stereo->isBool()))
+        const Json* periods = parsed.find("alsaPeriods");
+        if (obj.size() != 5U + (stereo ? 1U : 0U) + (periods ? 1U : 0U) || (stereo && ! stereo->isBool()))
             return Invalid { .error = "unexpected settings fields or invalid stereoInput flag" };
 
         const Json* versionVal = parsed.find("version");
@@ -366,6 +369,8 @@ namespace soundor::vst3host
         AudioSettings settings;
         settings.driver = driverVal->asString();
         settings.stereoInput = stereo && stereo->asBool();
+        if (periods && ! extractStrictInt(*periods, 2, 4, settings.alsaPeriods))
+            return Invalid { .error = "ALSA period count must be an integer between 2 and 4" };
         if (! extractStrictInt(*inputVal, minAsioInput, maxAsioInput, settings.input))
             return Invalid { .error = "settings input must be an integer between 1 and 1024" };
         if (! validInput(settings.input, settings.stereoInput))
@@ -393,6 +398,8 @@ namespace soundor::vst3host
             json.set("stereoInput", true);
         json.set("firstOutput", settings.firstOutput);
         json.set("frames", settings.frames);
+        if (settings.alsaPeriods != AudioSettings {}.alsaPeriods)
+            json.set("alsaPeriods", settings.alsaPeriods);
         const std::string payload = json.dump() + '\n';
         if (payload.size() > maxSettingsBytes)
             throw std::runtime_error("serialized settings exceed 16 KiB limit");

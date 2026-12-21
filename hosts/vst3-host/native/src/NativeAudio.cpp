@@ -2,6 +2,10 @@
 
 #include "imgui.h"
 
+#if defined(__linux__)
+    #include <pa_linux_alsa.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -154,7 +158,13 @@ namespace soundor::vst3host
             throw std::runtime_error("Choose available input and output channels.");
         stop();
         active_ = draft_;
-        const auto latency = static_cast<double>(active_.frames) / device->rate;
+#if defined(__linux__)
+        // PortAudio's ALSA backend adds one hardware period to suggestedLatency
+        // when sizing the ring. Leave the callback and VST3 block size alone.
+        const double latency = static_cast<double>(active_.frames * (active_.alsaPeriods - 1)) / device->rate;
+#else
+        const double latency = static_cast<double>(active_.frames) / device->rate;
+#endif
         PaStreamParameters in { device->index, std::max(lastInput, std::min(2, device->inputs)),
                                 paFloat32 | paNonInterleaved, latency, nullptr };
         PaStreamParameters out { device->index, active_.firstOutput + 1, paFloat32 | paNonInterleaved, latency,
@@ -191,7 +201,9 @@ namespace soundor::vst3host
         inputCount_ = static_cast<size_t>(in.channelCount);
         outputCount_ = static_cast<size_t>(out.channelCount);
         blocks_ = 0;
-        overruns_ = 0;
+        inputErrors_ = 0;
+        outputErrors_ = 0;
+        skipped_ = 0;
         lastBlocks_ = 0;
         saved_ = false;
         failed_ = false;
@@ -201,6 +213,10 @@ namespace soundor::vst3host
                       (info->inputLatency + info->outputLatency) * 1000);
         status_ = status;
         progress_ = std::chrono::steady_clock::now();
+#if defined(__linux__)
+        // PortAudio falls back to normal scheduling if FIFO permission is denied.
+        PaAlsa_EnableRealtimeScheduling(stream_, 1);
+#endif
         requireAudio(Pa_StartStream(stream_));
     }
 
@@ -208,8 +224,10 @@ namespace soundor::vst3host
                               PaStreamCallbackFlags flags, void* data) noexcept
     {
         auto& self = *static_cast<NativeAudio*>(data);
-        if (flags & (paInputOverflow | paOutputUnderflow))
-            self.overruns_.fetch_add(1, std::memory_order_relaxed);
+        if (flags & (paInputUnderflow | paInputOverflow))
+            self.inputErrors_.fetch_add(1, std::memory_order_relaxed);
+        if (flags & (paOutputUnderflow | paOutputOverflow))
+            self.outputErrors_.fetch_add(1, std::memory_order_relaxed);
         auto* out = static_cast<float**>(output);
         const auto* in = static_cast<const float* const*>(input);
         const size_t first = static_cast<size_t>(self.active_.firstOutput - 1);
@@ -238,6 +256,8 @@ namespace soundor::vst3host
         }
         if (processed)
             self.blocks_.fetch_add(1, std::memory_order_relaxed);
+        else
+            self.skipped_.fetch_add(1, std::memory_order_relaxed);
         return paContinue;
     }
     void NativeAudio::poll()
@@ -377,6 +397,13 @@ namespace soundor::vst3host
                         draft_.frames = frames;
                 ImGui::EndCombo();
             }
+#if defined(__linux__)
+            ImGui::TextUnformatted("ALSA periods (requested)");
+            int index = draft_.alsaPeriods - 2;
+            constexpr const char* choices[] { "2 - Lowest latency", "3 - Balanced", "4 - More buffering" };
+            if (ImGui::Combo("##periods", &index, choices, 3))
+                draft_.alsaPeriods = index + 2;
+#endif
         }
         ImGui::Spacing();
         ImGui::BeginDisabled(! device || command_ == Command::permission);
@@ -398,7 +425,9 @@ namespace soundor::vst3host
             ImGui::Separator();
             ImGui::TextWrapped("%s", active_.driver.c_str());
             ImGui::TextUnformatted(status_.c_str());
-            ImGui::Text("Buffer errors: %u", overruns_.load());
+            ImGui::Text("Buffer errors: %u in / %u out", inputErrors_.load(), outputErrors_.load());
+            ImGui::Text("Audio load: %.0f%%", Pa_GetStreamCpuLoad(stream_) * 100);
+            ImGui::Text("Skipped blocks: %u", skipped_.load());
             ImGui::TextUnformatted("Input");
             ImGui::ProgressBar(monitor_.inputPeak.exchange(0), ImVec2(-1, 8), "");
             ImGui::TextUnformatted("Output");
@@ -425,9 +454,12 @@ namespace soundor::vst3host
             layout_.configure(plugin_, setup, stereo);
             process_ = std::make_unique<LiveProcess>(plugin_);
             extra.fill(1);
-            if (callback(inputs.data(), outputs.data(), frames, nullptr, 0, this) != paContinue || extra[0] != 0)
+            const auto flags = stereo ? paInputOverflow | paOutputUnderflow : paNoFlag;
+            if (callback(inputs.data(), outputs.data(), frames, nullptr, flags, this) != paContinue || extra[0] != 0)
                 throw std::runtime_error("Offline routing check failed");
         }
+        if (inputErrors_ != 1 || outputErrors_ != 1 || skipped_ != 0)
+            throw std::runtime_error("Incorrect callback error counts");
         if (blocks_ != 3)
             throw std::runtime_error("Plugin did not process the test blocks");
         std::printf("%s: checked mono and stereo input routing\n", backend);
