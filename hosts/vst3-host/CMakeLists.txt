@@ -162,9 +162,10 @@ if(WIN32)
                                            native/src/EditorAreaWindows.cpp)
   target_link_libraries(soundor-vst3-host PRIVATE user32 gdi32)
   if(SOUNDOR_VST3_HOST_ASIO)
-    target_sources(soundor-vst3-host PRIVATE native/src/AsioCore.cpp native/src/AsioRuntime.cpp)
+    target_sources(soundor-vst3-host PRIVATE native/src/AsioCore.cpp native/src/AsioRuntime.cpp
+                                             native/src/AsioSettingsDialog.cpp native/src/AsioSettings.rc)
     target_compile_definitions(soundor-vst3-host PRIVATE SOUNDOR_VST3_HOST_HAS_ASIO=1)
-    target_link_libraries(soundor-vst3-host PRIVATE portaudio ASIO::host)
+    target_link_libraries(soundor-vst3-host PRIVATE portaudio ASIO::host comctl32)
   endif()
 elseif(APPLE)
   target_sources(soundor-vst3-host PRIVATE native/src/EventLoopMac.mm native/src/EditorWindowMac.mm

@@ -1,6 +1,7 @@
 // Windows opt-in ASIO live-play backend using PortAudio + Steinberg ASIO SDK
 // and the existing VST3 Plugin + Windows EditorWindow (no Node protocol or SDL).
 #include "AsioCore.h"
+#include "AsioSettingsDialog.h"
 #include "EditorWindow.h"
 #include "EventLoop.h"
 #include "Plugin.h"
@@ -322,7 +323,20 @@ namespace soundor::vst3host
             int32 configuredBlockSize = 0;
             EventLoop::Id watchdogTimerId = 0;
             HWND editorHwnd = nullptr;
+            AudioSettings lastRequestedSettings {};
+            bool recoveryPromptedForIdle = false;
             std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
+
+            void openSettingsFromEditor() const
+            {
+                if (! controller || controller->busy() || controller->exitRequested())
+                    return;
+                AudioSettings draft = lastRequestedSettings;
+                if (const auto* playing = std::get_if<Playing>(&controller->playback()))
+                    draft = playing->current;
+                SettingsDialog dialog { .draft = draft, .live = controller->report() };
+                showSettings(editorHwnd, *controller, dialog);
+            }
 
             void logAttemptStats() const
             {
@@ -393,6 +407,7 @@ namespace soundor::vst3host
                                            std::array<int, 2> selectors, AsioAttempt& attempt, bool& preserved,
                                            std::string& error)
                 {
+                    lastRequestedSettings = settings;
                     double currentRate = 0.0;
                     if (! queryCurrentAsioSampleRate(selected.name, currentRate, error))
                         return false;
@@ -537,6 +552,8 @@ namespace soundor::vst3host
                                 return false;
                             }
                             plugin->openEditor(std::nullopt);
+                            if (editorHwnd != nullptr)
+                                attachAsioSettingsMenu(editorHwnd, [this] { openSettingsFromEditor(); });
                             configuredRate = report.rate;
                             configuredBlockSize = blockSize;
                             pluginSetupValid = true;
@@ -777,9 +794,41 @@ namespace soundor::vst3host
                             .count());
                 };
 
+                hooks.onStateChanged = [this]
+                {
+                    refreshActiveSettingsDialog();
+                    if (! controller)
+                        return;
+                    if (std::holds_alternative<Playing>(controller->playback())
+                        || std::holds_alternative<Starting>(controller->playback()))
+                    {
+                        recoveryPromptedForIdle = false;
+                        return;
+                    }
+                    if (std::holds_alternative<Idle>(controller->playback()) && editorHwnd != nullptr
+                        && ! recoveryPromptedForIdle && ! controller->exitRequested() && loop)
+                    {
+                        recoveryPromptedForIdle = true;
+                        loop->post(
+                            [this]
+                            {
+                                if (! queuedAlive.load(std::memory_order_acquire) || ! controller)
+                                    return;
+                                if (std::holds_alternative<Idle>(controller->playback()) && editorHwnd != nullptr
+                                    && ! controller->exitRequested())
+                                {
+                                    openSettingsFromEditor();
+                                }
+                            });
+                    }
+                };
+
+                hooks.onSaveError = [] { refreshActiveSettingsDialog(); };
+
                 hooks.onFatalShutdown = [this]
                 {
                     queuedAlive.store(false, std::memory_order_release);
+                    closeActiveSettingsDialog();
                     if (loop)
                         loop->quit();
                 };
@@ -795,6 +844,8 @@ namespace soundor::vst3host
 
                 hooks.closeEditor = [this]
                 {
+                    if (editorHwnd != nullptr)
+                        detachAsioSettingsMenu(editorHwnd);
                     if (plugin && plugin->editorOpen())
                         plugin->closeEditor();
                     editorHwnd = nullptr;
@@ -910,7 +961,20 @@ namespace soundor::vst3host
             auto player = std::make_unique<AsioPlayer>();
             player->bundlePath = bundle;
             player->settingsPath = defaultAsioSettingsPath();
+            player->lastRequestedSettings = initial;
             player->init(persistConfirmed);
+
+            auto handlePreservedExit = [&]() -> std::optional<int>
+            {
+                if (! std::holds_alternative<Preserved>(player->controller->playback())
+                    && ! player->controller->result().preservedCallbackResources)
+                    return std::nullopt;
+                const AsioSessionResult result = player->controller->result();
+                if (! result.error.empty())
+                    std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
+                retainPreservedPlayer(std::move(player));
+                return result.exitCode != 0 ? result.exitCode : 1;
+            };
 
             if (initialInvalidError.has_value())
             {
@@ -918,25 +982,36 @@ namespace soundor::vst3host
                 player->controller->setIdleError(*initialInvalidError);
                 std::fprintf(stderr, "soundor-vst3-host: saved ASIO settings invalid: %s\n",
                              initialInvalidError->c_str());
-                player->controller->shutdown();
-                return 1;
+                SettingsDialog dialog { .draft = initial, .live = std::nullopt };
+                showSettings(nullptr, *player->controller, dialog);
+                if (const auto code = handlePreservedExit(); code.has_value())
+                    return *code;
+                if (player->controller->exitRequested() || ! player->plugin
+                    || std::holds_alternative<Idle>(player->controller->playback()))
+                {
+                    player->controller->shutdown();
+                    return 1;
+                }
             }
-
-            player->controller->apply(initial);
-            if (std::holds_alternative<Preserved>(player->controller->playback())
-                || player->controller->result().preservedCallbackResources)
+            else
             {
-                const AsioSessionResult result = player->controller->result();
-                if (! result.error.empty())
-                    std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
-                retainPreservedPlayer(std::move(player));
-                return result.exitCode != 0 ? result.exitCode : 1;
-            }
-            if (const auto* idle = std::get_if<Idle>(&player->controller->playback()))
-            {
-                std::fprintf(stderr, "soundor-vst3-host: %s\n", idle->error.c_str());
-                player->controller->shutdown();
-                return 1;
+                player->controller->apply(initial);
+                if (const auto code = handlePreservedExit(); code.has_value())
+                    return *code;
+                if (const auto* idle = std::get_if<Idle>(&player->controller->playback()))
+                {
+                    std::fprintf(stderr, "soundor-vst3-host: %s\n", idle->error.c_str());
+                    SettingsDialog dialog { .draft = initial, .live = std::nullopt };
+                    showSettings(nullptr, *player->controller, dialog);
+                    if (const auto code = handlePreservedExit(); code.has_value())
+                        return *code;
+                    if (player->controller->exitRequested() || ! player->plugin
+                        || std::holds_alternative<Idle>(player->controller->playback()))
+                    {
+                        player->controller->shutdown();
+                        return 1;
+                    }
+                }
             }
 
             if (! player->controller->exitRequested())
@@ -946,11 +1021,8 @@ namespace soundor::vst3host
             const AsioSessionResult result = player->controller->result();
             if (! result.error.empty())
                 std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
-            if (std::holds_alternative<Preserved>(player->controller->playback()) || result.preservedCallbackResources)
-            {
-                retainPreservedPlayer(std::move(player));
-                return result.exitCode != 0 ? result.exitCode : 1;
-            }
+            if (const auto code = handlePreservedExit(); code.has_value())
+                return *code;
             return result.exitCode;
         }
     } // namespace
