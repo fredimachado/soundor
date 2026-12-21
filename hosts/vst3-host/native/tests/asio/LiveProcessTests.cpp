@@ -80,7 +80,7 @@ try
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             audio.stop();
-            require(audio.confirmed(), "ALSA null device did not process any audio");
+            require(audio.confirmed(), "ALSA test device did not process any audio");
             require(std::get<AudioSettings>(readSettings(file)) == saved, "ALSA routing changed");
         }
         return 0;
