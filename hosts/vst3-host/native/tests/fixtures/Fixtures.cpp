@@ -87,8 +87,8 @@ namespace soundor::fixtures
         tresult PLUGIN_API setBusArrangements(SpeakerArrangement* inputs, int32 numIns, SpeakerArrangement* outputs,
                                               int32 numOuts) override
         {
-            // Mono or stereo, the same in and out; the sidechain stays mono.
-            if (numIns != 2 || numOuts != 1 || inputs[0] != outputs[0]
+            // The main buses can vary independently. The sidechain stays mono.
+            if (numIns != 2 || numOuts != 1 || (outputs[0] != SpeakerArr::kMono && outputs[0] != SpeakerArr::kStereo)
                 || (inputs[0] != SpeakerArr::kMono && inputs[0] != SpeakerArr::kStereo)
                 || inputs[1] != SpeakerArr::kMono)
                 return kResultFalse;
@@ -153,7 +153,9 @@ namespace soundor::fixtures
                 const bool bypassed = bypass.at(frame) > 0.5;
                 for (size_t channel = 0; channel < channels; ++channel)
                 {
-                    float sample = in.channelBuffers32[channel][frame];
+                    float sample = in.channelBuffers32[in.numChannels == 1 ? 0 : channel][frame];
+                    if (in.numChannels == 2 && out.numChannels == 1)
+                        sample = 0.5F * (sample + in.channelBuffers32[1][frame]);
                     if (sidechain)
                         sample += data.inputs[1].channelBuffers32[0][frame];
                     if (! bypassed)

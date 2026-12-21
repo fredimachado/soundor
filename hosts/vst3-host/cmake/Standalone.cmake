@@ -99,7 +99,7 @@ if(NOT check STREQUAL "0")
   if(PLAYER_DEBUG)
     message(FATAL_ERROR "The file player could not load the VST3 with an active audio output (exit ${check}).")
   endif()
-  message(FATAL_ERROR "The staged app could not load the VST3 (exit ${check}). ASIO requires a mono-to-stereo effect.")
+  message(FATAL_ERROR "The staged app could not load the VST3 (exit ${check}). ASIO requires an effect with mono or stereo main input and output buses.")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${app}.zip" --format=zip -- "${app}"
   WORKING_DIRECTORY "${out}" COMMAND_ERROR_IS_FATAL ANY)

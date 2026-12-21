@@ -262,6 +262,12 @@ namespace
 
         // 4-input ASIO device with input 3 opens 3 inputs and selects index 2
         {
+            const auto pair = selectAsioDevice(devices, "Quad ASIO", 3, true);
+            CHECK(pair.inputChannelCount == 4 && pair.inputChannelIndex == 2);
+            CHECK(isDraftValid(AudioSettings { .driver = "Quad ASIO", .input = 3, .stereoInput = true }, devices));
+            CHECK(! isDraftValid(AudioSettings { .driver = "MonoIn ASIO", .input = 1, .stereoInput = true }, devices));
+            CHECK(throws<std::runtime_error>([&] { (void)selectAsioDevice(devices, "MonoIn ASIO", 1, true); }));
+            CHECK(throws<std::invalid_argument>([&] { (void)selectAsioDevice(devices, "Quad ASIO", 2, true); }));
             const auto selected = selectAsioDevice(devices, "Quad ASIO", 3);
             CHECK(selected.index == 7);
             CHECK(selected.inputChannelCount == 3);
@@ -656,6 +662,18 @@ namespace
         CHECK(file != asioSettingsPath(root, "plugins/Other.vst3"));
         CHECK(asioSettingsPath({}, "plugins/Effect.vst3").empty());
 
+        // Older mono preferences and stereo pairs share the same settings file.
+        const AudioSettings pair { .driver = "Example ASIO", .input = 3, .stereoInput = true };
+        const auto pairFile = file.parent_path() / "stereo.json";
+        saveSettings(pairFile, pair);
+        const auto savedPair = readSettings(pairFile);
+        CHECK(std::get<AudioSettings>(savedPair) == pair);
+        CHECK(resolve(Restore { .bundle = "effect" }, savedPair) == pair);
+        const auto overrideInput = resolve(Restore { .bundle = "effect", .input = 2 }, savedPair);
+        CHECK(! overrideInput.stereoInput && overrideInput.input == 2);
+        CHECK(throws<std::invalid_argument>(
+            [&] { saveSettings(pairFile, AudioSettings { .driver = "A", .input = 2, .stereoInput = true }); }));
+
         // Missing file returns Missing
         CHECK(std::holds_alternative<Missing>(readSettings(file)));
 
@@ -668,6 +686,7 @@ namespace
             if (const auto* s = std::get_if<AudioSettings>(&loaded))
             {
                 CHECK(s->driver == "Example ASIO");
+                CHECK(! s->stereoInput);
                 CHECK(s->input == 2);
                 CHECK(s->firstOutput == 3);
                 CHECK(s->frames == 64);
@@ -703,6 +722,8 @@ namespace
             "{not json",
             "null",
             "[]",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"stereoInput":true})",
+            R"({"version":1,"driver":"A","input":1,"firstOutput":1,"frames":128,"stereoInput":1})",
             R"({"version":1,"driver":"A","input":2,"firstOutput":1})",
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"extra":true})",
             R"({"Version":1,"driver":"A","input":2,"firstOutput":1,"frames":128})",
@@ -861,8 +882,10 @@ namespace
             std::array<const float*, 2> ins { in0.data(), in1.data() };
             std::array<float*, 4> outs { out0.data(), out1.data(), out2.data(), out3.data() };
 
-            auto fakeProcess = [&](std::span<const float> monoIn, std::span<float> left, std::span<float> right)
+            auto fakeProcess = [&](InputChannels selected, std::span<float> left, std::span<float> right)
             {
+                CHECK(selected.size() == 1);
+                const std::span<const float> monoIn(selected[0], left.size());
                 CHECK(monoIn.size() == shortFrames);
                 // Confirm selected input is channel 2 (0.4F), NOT channel 1 (0.9F).
                 for (float s : monoIn)
@@ -903,8 +926,9 @@ namespace
             for (int block = 0; block < 4; ++block)
             {
                 CHECK(render(state, fullIns, 1, fullOuts, capacity,
-                             [](std::span<const float> mono, std::span<float> l, std::span<float> r)
+                             [](InputChannels selected, std::span<float> l, std::span<float> r)
                              {
+                                 const std::span<const float> mono(selected[0], l.size());
                                  for (size_t i = 0; i < mono.size(); ++i)
                                  {
                                      l[i] = mono[i];
@@ -928,7 +952,7 @@ namespace
             std::array<float*, 2> outs { out0.data(), out1.data() };
 
             CHECK(render(state, ins, 0, outs, 4,
-                         [](std::span<const float>, std::span<float> l, std::span<float> r)
+                         [](InputChannels, std::span<float> l, std::span<float> r)
                          {
                              l[0] = 10.0F;
                              r[0] = -10.0F;
@@ -961,7 +985,7 @@ namespace
             std::array<float*, 3> outs { out0.data(), out1.data(), out2.data() };
             bool called = false;
             CHECK(! render(state, ins, 0, outs, 65,
-                           [&](std::span<const float>, std::span<float>, std::span<float>)
+                           [&](InputChannels, std::span<float>, std::span<float>)
                            {
                                called = true;
                                return ProcessStatus::ok;
@@ -983,7 +1007,7 @@ namespace
             std::array<float, 4> out0 { 2.0F, 2.0F, 2.0F, 2.0F };
             std::array<float, 4> out1 { 2.0F, 2.0F, 2.0F, 2.0F };
             bool called = false;
-            auto noop = [&](std::span<const float>, std::span<float>, std::span<float>)
+            auto noop = [&](InputChannels, std::span<float>, std::span<float>)
             {
                 called = true;
                 return ProcessStatus::ok;
@@ -1030,7 +1054,7 @@ namespace
             std::array<float*, 2> outs { out0.data(), out1.data() };
 
             CHECK(render(state, ins, 0, outs, 4,
-                         [](std::span<const float>, std::span<float> l, std::span<float> r)
+                         [](InputChannels, std::span<float> l, std::span<float> r)
                          {
                              // Even if stale/partial writes occurred before reporting busy, render clears them.
                              l[0] = 0.7F;
@@ -1055,7 +1079,7 @@ namespace
             std::array<float*, 2> outs { out0.data(), out1.data() };
 
             CHECK(! render(state, ins, 0, outs, 4,
-                           [](std::span<const float>, std::span<float> l, std::span<float> r)
+                           [](InputChannels, std::span<float> l, std::span<float> r)
                            {
                                l[0] = 0.9F;
                                r[0] = -0.9F;
@@ -1066,7 +1090,7 @@ namespace
 
             state.gain = asioMonitorTargetGain;
             CHECK(! render(state, ins, 0, outs, 4,
-                           [](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                           [](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
                            {
                                l[0] = 0.9F;
                                r[0] = 0.9F;
@@ -1078,7 +1102,7 @@ namespace
             state.gain = asioMonitorTargetGain;
             CHECK(! render(
                 state, ins, 0, outs, 4,
-                [](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                [](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
                     l[0] = 0.9F;
                     r[0] = 0.9F;
@@ -1086,6 +1110,35 @@ namespace
                 }));
             CHECK(state.gain == 0.0F);
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
+        }
+
+        {
+            AsioMonitor monitor;
+            Render state { .capacity = 2, .gain = asioMonitorTargetGain, .monitor = &monitor, .stereoInput = true };
+            const std::array left { 0.25F, 0.5F };
+            const std::array right { -0.75F, -0.125F };
+            std::array<const float*, 4> inputs { nullptr, nullptr, left.data(), right.data() };
+            std::array<float, 2> outL {}, outR {};
+            std::array outputs { outL.data(), outR.data() };
+            bool processed = false;
+            int calls = 0;
+            const auto route = [&](InputChannels in, std::span<float> l, std::span<float> r)
+            {
+                ++calls;
+                CHECK(in.size() == 2);
+                std::copy_n(in[0], l.size(), l.data());
+                std::copy_n(in[1], r.size(), r.data());
+                return ProcessStatus::ok;
+            };
+            CHECK(renderGuarded(state, inputs, 2, outputs, 2, 1, [] { return 1UL; }, route, processed));
+            CHECK(processed && calls == 1);
+            CHECK(approx(outL[0], left[0] * asioMonitorTargetGain));
+            CHECK(approx(outR[0], right[0] * asioMonitorTargetGain));
+            CHECK(approx(monitor.inputPeak.load(), 0.75F));
+            CHECK(! render(state, inputs, 3, outputs, 2, route));
+            inputs[3] = nullptr;
+            CHECK(! render(state, inputs, 2, outputs, 2, route));
+            CHECK(outL[0] == 0 && outR[0] == 0 && calls == 1);
         }
 
         // 7. renderGuarded checks lock-free generation before processing and before publishing audio
@@ -1104,7 +1157,7 @@ namespace
             bool processedOk = true;
             CHECK(renderGuarded(
                 state, ins, 0, outs, 4, 1UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
-                [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                [&](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
                     ++processCalls;
                     std::ranges::fill(l, 1.0F);
@@ -1122,7 +1175,7 @@ namespace
             gen.store(5, std::memory_order_release);
             CHECK(renderGuarded(
                 state, ins, 0, outs, 4, 5UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
-                [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                [&](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
                     std::ranges::fill(l, 0.8F);
                     std::ranges::fill(r, 0.8F);
@@ -1140,7 +1193,7 @@ namespace
             gen.store(6, std::memory_order_release);
             CHECK(renderGuarded(
                 state, ins, 0, outs, 4, 6UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
-                [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
+                [&](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
                     std::ranges::fill(l, 0.5F);
                     std::ranges::fill(r, -0.5F);
@@ -1596,7 +1649,7 @@ namespace
             processed = false;
             CHECK(renderGuarded(
                 state, inputs, 0, outputs, in.size(), 1UL, [&] { return generation; },
-                [&](std::span<const float>, std::span<float> l, std::span<float> r)
+                [&](InputChannels, std::span<float> l, std::span<float> r)
                 {
                     if (invalidate)
                         ++generation;
@@ -2658,6 +2711,31 @@ namespace
             CHECK(! controller.lastPanelError().empty());
             CHECK(std::holds_alternative<Playing>(controller.playback()));
             controller.shutdown();
+        }
+
+        {
+            PluginLifecycle lifecycle;
+            int switches = 0;
+            const auto changeInput = [&](bool stereo)
+            {
+                bool fatal = false;
+                std::string error;
+                const auto load = [](double, int32_t, std::string&) { return true; };
+                const auto ready = [](std::string&) { return true; };
+                return lifecycle.prepare(
+                    48000, 128, load, ready,
+                    [&](double, int32_t, std::string&)
+                    {
+                        ++switches;
+                        return true;
+                    },
+                    ready, fatal, error, stereo);
+            };
+            CHECK(changeInput(false));
+            CHECK(changeInput(true));
+            CHECK(changeInput(true));
+            CHECK(changeInput(false));
+            CHECK(switches == 2);
         }
 
         // 10. PluginLifecycle distinguishes initial acquisition from previously opened plugin:

@@ -63,37 +63,82 @@ try
     right.fill(-0.25F);
     const std::array<const float*, 2> inputs { left.data(), right.data() };
     const std::array outputs { outLeft.data(), outRight.data() };
-    const std::scoped_lock processing(plugin.processing());
-    require(! live.process(inputs, outputs, capacity + 1), "accepted oversized block");
-    require(! live.process(inputs, outputs, 0), "accepted empty block");
-    require(! live.process({}, outputs, capacity), "accepted mismatched input layout");
-    require(! live.process(inputs, {}, capacity), "accepted mismatched output layout");
-
-    for (size_t block = 0; block < 100; ++block)
     {
-        const auto frames = block % 2 == 0 ? capacity : 17;
-        // Fixture Gain multiplies by twice the last normalized edit and adds
-        // the active sidechain (which the live host must supply as silence).
-        if (block % 3 == 0)
+        const std::scoped_lock processing(plugin.processing());
+        require(! live.process(inputs, outputs, capacity + 1), "accepted oversized block");
+        require(! live.process(inputs, outputs, 0), "accepted empty block");
+        require(! live.process({}, outputs, capacity), "accepted mismatched input layout");
+        require(! live.process(inputs, {}, capacity), "accepted mismatched output layout");
+
+        for (size_t block = 0; block < 100; ++block)
         {
-            for (int i = 0; i < 32; ++i)
-                plugin.editParameter(1, 0.0);
-            plugin.editParameter(1, block % 2 == 0 ? 0.25 : 0.75);
-        }
-        outLeft.fill(0);
-        outRight.fill(0);
-        counting = true;
-        const bool ok = live.process(inputs, outputs, frames);
-        counting = false;
-        require(ok, "process failed");
-        require(heapOperations == 0, "ordinary new/delete in live processing");
-        const float scale = (block / 3) % 2 == 0 ? 0.5F : 1.5F;
-        for (size_t i = 0; i < capacity; ++i)
-        {
-            require(outLeft[i] == (i < frames ? 0.5F * scale : 0.0F), "wrong left sample");
-            require(outRight[i] == (i < frames ? -0.25F * scale : 0.0F), "wrong right sample");
+            const auto frames = block % 2 == 0 ? capacity : 17;
+            // Fixture Gain multiplies by twice the last normalized edit and adds
+            // the active sidechain (which the live host must supply as silence).
+            if (block % 3 == 0)
+            {
+                for (int i = 0; i < 32; ++i)
+                    plugin.editParameter(1, 0.0);
+                plugin.editParameter(1, block % 2 == 0 ? 0.25 : 0.75);
+            }
+            outLeft.fill(0);
+            outRight.fill(0);
+            counting = true;
+            const bool ok = live.process(inputs, outputs, frames);
+            counting = false;
+            require(ok, "process failed");
+            require(heapOperations == 0, "ordinary new/delete in live processing");
+            const float scale = (block / 3) % 2 == 0 ? 0.5F : 1.5F;
+            for (size_t i = 0; i < capacity; ++i)
+            {
+                require(outLeft[i] == (i < frames ? 0.5F * scale : 0.0F), "wrong left sample");
+                require(outRight[i] == (i < frames ? -0.25F * scale : 0.0F), "wrong right sample");
+            }
         }
     }
+
+    for (const int in : { 1, 2 })
+    {
+        for (const int out : { 1, 2 })
+        {
+            const LiveLayout layout { .inputs = in, .outputs = out };
+            layout.configure(plugin, setup, false);
+            require(plugin.mainInputChannels() == in && plugin.mainOutputChannels() == out, "wrong fixture layout");
+            LiveProcess routed(plugin);
+            const std::scoped_lock processing(plugin.processing());
+            for (const size_t width : { 1U, 2U })
+            {
+                const auto selected = std::span(inputs).first(width);
+                plugin.editParameter(1, 0.5);
+                outLeft.fill(0);
+                outRight.fill(0);
+                counting = true;
+                const bool ok = routed.process(selected, outputs, 17);
+                counting = false;
+                require(ok && heapOperations == 0, "routing failed or allocated on the processing thread");
+                const bool stereo = width == 2 && in == 2 && out == 2;
+                const float mono = width == 1 ? 0.5F : 0.125F;
+                for (size_t i = 0; i < 17; ++i)
+                {
+                    require(outLeft[i] == (stereo ? 0.5F : mono), "wrong left routing");
+                    require(outRight[i] == (stereo ? -0.25F : mono), "wrong right routing");
+                }
+                require(outLeft[17] == 0 && outRight[17] == 0, "wrote past a short block");
+            }
+        }
+    }
+    const LiveLayout guitar { .inputs = 1, .outputs = 2 };
+    guitar.configure(plugin, setup, false);
+    const auto original = LiveLayout::current(plugin);
+    original.configure(plugin, setup, true);
+    require(plugin.mainInputChannels() == 2 && plugin.mainOutputChannels() == 2,
+            "stereo input did not select stereo buses");
+    original.configure(plugin, setup, false);
+    require(plugin.mainInputChannels() == 1 && plugin.mainOutputChannels() == 2,
+            "mono input did not restore the original layout");
+    require(! LiveLayout { .inputs = 0, .outputs = 2 }.supported()
+                && ! LiveLayout { .inputs = 2, .outputs = 6 }.supported(),
+            "unsupported layout accepted");
     return 0;
 }
 catch (const std::exception& error)

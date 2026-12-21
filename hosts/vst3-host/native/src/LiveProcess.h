@@ -8,9 +8,22 @@
 
 namespace soundor::vst3host
 {
+    // Remember the original main buses so a stereo hardware selection can
+    // request a stereo layout and a later mono selection can restore them.
+    struct LiveLayout
+    {
+        int inputs;
+        int outputs;
+
+        static LiveLayout current(const Plugin& plugin);
+        [[nodiscard]] bool supported() const;
+        void configure(Plugin& plugin, Setup setup, bool stereoInput) const;
+    };
+
     /** Prepare after stream negotiation on the control thread. For each block,
         the caller holds Plugin::processing() and supplies valid audio channels
-        with cleared outputs. This path has no MIDI or meter consumers. */
+        with one or two hardware inputs and a cleared stereo output pair.
+        This path has no MIDI or meter consumers. */
     class LiveProcess
     {
     public:
@@ -23,7 +36,7 @@ namespace soundor::vst3host
         struct Buses
         {
             Buses(const std::vector<Plugin::Bus>& layout, size_t capacity, bool directOutput);
-            bool bind(const std::vector<Plugin::Bus>& layout, size_t channels, size_t frames);
+            bool bind(const std::vector<Plugin::Bus>& layout, size_t frames);
 
             std::vector<Vst::AudioBusBuffers> buffers;
             std::vector<std::vector<float*>> pointers;

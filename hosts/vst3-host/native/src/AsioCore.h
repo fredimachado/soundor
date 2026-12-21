@@ -29,6 +29,7 @@ namespace soundor::vst3host
         int input = 1;
         int firstOutput = 1;
         int frames = 128;
+        bool stereoInput = false;
 
         bool operator==(const AudioSettings&) const = default;
     };
@@ -98,7 +99,7 @@ namespace soundor::vst3host
     };
 
     SelectedAsioDevice selectAsioDevice(std::span<const AsioDeviceDescriptor> devices, std::string_view driverName,
-                                        int oneBasedInput);
+                                        int oneBasedInput, bool stereoInput = false);
 
     std::vector<AsioDeviceDescriptor> listAsioDevices(std::span<const AsioDeviceDescriptor> devices);
     std::array<int, 2> outputSelectors(const AsioDeviceDescriptor& device, int firstOutput);
@@ -137,14 +138,17 @@ namespace soundor::vst3host
         size_t capacity = 0;
         float gain {};
         AsioMonitor* monitor = nullptr;
+        bool stereoInput = false;
     };
+
+    using InputChannels = std::span<const float* const>;
 
     inline constexpr float asioMonitorTargetGain = defaultMonitorPercent / 100.0F;
     inline constexpr float asioMonitorGainStep = 1.0F / 480.0F;
 
     /** Real-time-safe audio callback render helper. Clears every valid output
         first, validates pointers and frame count, runs `process` on the
-        selected mono input, applies monitor gain and a finite clamp,
+        selected input channels, applies monitor gain and a finite clamp,
         and catches all exceptions. Returns false on fatal error (invalid
         buffers, oversized block, process failure, or exception). */
     template <class Process>
@@ -165,7 +169,8 @@ namespace soundor::vst3host
         clearAllOutputs();
 
         if (frames == 0 || frames > state.capacity || input >= inputs.size() || inputs[input] == nullptr
-            || outputs.size() < 2 || outputs[0] == nullptr || outputs[1] == nullptr)
+            || (state.stereoInput && (input + 1 >= inputs.size() || inputs[input + 1] == nullptr)) || outputs.size() < 2
+            || outputs[0] == nullptr || outputs[1] == nullptr)
         {
             state.gain = 0.0F;
             return false;
@@ -174,7 +179,7 @@ namespace soundor::vst3host
         ProcessStatus status = ProcessStatus::failed;
         try
         {
-            status = process(std::span<const float>(inputs[input], frames), std::span<float>(outputs[0], frames),
+            status = process(inputs.subspan(input, state.stereoInput ? 2 : 1), std::span<float>(outputs[0], frames),
                              std::span<float>(outputs[1], frames));
         }
         catch (...)
@@ -248,15 +253,15 @@ namespace soundor::vst3host
         }
 
         bool innerProcessed = false;
-        const bool ok = render(
-            state, inputs, input, outputs, frames,
-            [&](std::span<const float> monoIn, std::span<float> outLeft, std::span<float> outRight) -> ProcessStatus
-            {
-                const ProcessStatus status = process(monoIn, outLeft, outRight);
-                if (status == ProcessStatus::ok)
-                    innerProcessed = true;
-                return status;
-            });
+        const bool ok =
+            render(state, inputs, input, outputs, frames,
+                   [&](InputChannels selected, std::span<float> outLeft, std::span<float> outRight) -> ProcessStatus
+                   {
+                       const ProcessStatus status = process(selected, outLeft, outRight);
+                       if (status == ProcessStatus::ok)
+                           innerProcessed = true;
+                       return status;
+                   });
         if (! ok)
             return false;
 
@@ -273,9 +278,9 @@ namespace soundor::vst3host
             float outputPeak = 0;
             for (size_t i = 0; i < frames; ++i)
             {
-                const float sample = inputs[input][i];
-                if (std::isfinite(sample))
-                    inputPeak = std::max(inputPeak, std::abs(sample));
+                for (const float* channel : inputs.subspan(input, state.stereoInput ? 2 : 1))
+                    if (std::isfinite(channel[i]))
+                        inputPeak = std::max(inputPeak, std::abs(channel[i]));
                 outputPeak = std::max(outputPeak, std::max(std::abs(outputs[0][i]), std::abs(outputs[1][i])));
             }
             AsioMonitor::publish(state.monitor->inputPeak, inputPeak);
@@ -372,6 +377,8 @@ namespace soundor::vst3host
         std::optional<double> inputMs;
         std::optional<double> outputMs;
         uint32_t pluginSamples = 0;
+        int pluginInputs = 0;
+        int pluginOutputs = 0;
     };
 
     /** Returns inputMs + outputMs only when both are present, finite, and
@@ -490,13 +497,14 @@ namespace soundor::vst3host
     {
         PluginAcquireStage stage = PluginAcquireStage::uninitialized;
         bool setupValid = false;
+        bool configuredStereoInput = false;
         double configuredRate = 0.0;
         int32_t configuredBlockSize = 0;
 
         template <class LoadFn, class OpenEditorFn, class ReconfigureFn, class VerifyReadyFn>
         bool prepare(double targetRate, int32_t targetBlockSize, LoadFn&& loadPlugin, OpenEditorFn&& openEditor,
                      ReconfigureFn&& reconfigure, VerifyReadyFn&& verifyActiveWithEditor, bool& unrecoverable,
-                     std::string& error)
+                     std::string& error, bool stereoInput = false)
         {
             unrecoverable = false;
             if (stage == PluginAcquireStage::failedInitial)
@@ -534,6 +542,7 @@ namespace soundor::vst3host
                     return false;
                 }
                 stage = PluginAcquireStage::ready;
+                configuredStereoInput = stereoInput;
                 configuredRate = targetRate;
                 configuredBlockSize = targetBlockSize;
                 setupValid = true;
@@ -541,7 +550,8 @@ namespace soundor::vst3host
             }
 
             // Already acquired with a live editor: preserve editor on failed reconfigure.
-            if (! setupValid || std::fabs(configuredRate - targetRate) > 1e-3 || configuredBlockSize != targetBlockSize)
+            if (! setupValid || configuredStereoInput != stereoInput || std::fabs(configuredRate - targetRate) > 1e-3
+                || configuredBlockSize != targetBlockSize)
             {
                 setupValid = false;
                 try
@@ -554,6 +564,7 @@ namespace soundor::vst3host
                     error = ex.what();
                     return false;
                 }
+                configuredStereoInput = stereoInput;
                 configuredRate = targetRate;
                 configuredBlockSize = targetBlockSize;
                 setupValid = true;

@@ -55,7 +55,7 @@ in this directory. The test extracts the ZIP and checks the plugin offline.
 ## Windows ASIO live play (opt-in)
 
 An opt-in, JUCE-free Windows x64 build (`SOUNDOR_VST3_HOST_ASIO=ON`, default
-`OFF`) runs a mono-to-stereo VST3 plugin directly against one Windows ASIO
+`OFF`) runs a VST3 effect with mono or stereo main buses against one Windows ASIO
 driver with its native editor window, bypassing SDL audio and the Node
 protocol.
 
@@ -75,13 +75,14 @@ the ASIO SDK; hardware-free unit tests (`soundor_vst3_host_asio_test`) still
 build and run with ASIO off.
 
 ASIO builds also run `soundor_vst3_host_live_test`. This test loads Fixture
-Gain without an audio device. It checks short blocks, silent sidechain input,
+Gain without an audio device. It checks all four mono/stereo bus layouts with one or two hardware inputs,
+short blocks, silent sidechain input,
 editor changes and ordinary C++ heap operations on the host processing thread.
 It cannot detect allocations inside a plugin DLL, the driver or other allocators.
 
 ### Package a portable Windows app
 
-In a Soundor project with a mono-in, stereo-out release effect, run
+In a Soundor project with a mono or stereo release effect, run
 `soundor build --target standalone` to build and package the project directly.
 This target uses the VST3 runtime, stores intermediates in the project cache
 and writes a fresh folder and ZIP under `.soundor/dist/standalone`.
@@ -98,7 +99,7 @@ pnpm standalone "D:\plugins\My Effect.vst3" "D:\art\My Effect.ico"
 The command builds a Windows x64 GUI player, embeds the icon, and stages the
 player, the bundle with its resources, and dependency notices in a fresh
 directory under `build/standalone/packages`. It loads the staged plugin offline
-as a mono-in, stereo-out effect before writing the ZIP. This executes plugin
+and checks that the main input and output each have one or two channels before writing the ZIP. This executes plugin
 code. Packaging does not rebuild the plugin or install a driver.
 
 Extract the whole ZIP and double-click `My Effect.exe`. The player finds
@@ -111,7 +112,7 @@ use the plugin class ID. Moving the folder preserves these preferences.
 - `--no-toolbar` hides the host strip. Audio Settings remains in the window's
   system menu and is available to compatible plugin UIs.
 - `--check` checks loading without showing the editor or starting audio.
-  Exit code zero means the expected bus layout was activated.
+  Exit code zero means both main buses are active and supported.
 
 To test packaging with a trusted single-effect fixture, set
 `SOUNDOR_TEST_STANDALONE_VST3` to its absolute bundle path and run
@@ -135,8 +136,8 @@ Close other audio hosts first, then run from `hosts/vst3-host`:
 settings from `%LOCALAPPDATA%\Soundor\<bundle name>\asio-v1.json`.
 On first use, choose a driver in Audio Settings. The initial selection uses
 input 1, outputs 1–2 and 128 frames. Explicit flags (`-Driver`, `-InputChannel` /
-`-Channel`, `-Frames`) override only the fields you pass without clobbering
-other saved values.
+`-Channel`, `-Frames`) override only the fields you pass. An explicit input
+channel selects mono. Older settings files keep their single input.
 
 List installed ASIO drivers or override individual fields (`-Plugin`,
 `-Driver`, `-InputChannel`, `-Frames`, `-HostExe`):
@@ -155,6 +156,22 @@ Direct CLI invocations:
 .\build\asio\bin\soundor-vst3-host.exe --asio 'D:\plugins\Effect.vst3' 'Example ASIO' 2 128 [--no-toolbar]
 ```
 
+### Input and output routing
+
+In **Audio Settings**, select a mono input (for example **Mono 2**) or an
+adjacent stereo pair (**Stereo 1-2**, **Stereo 3-4**, and so on). The
+**Live Stream Status** panel shows the plugin's active channel counts.
+The player saves the confirmed input selection with the driver settings.
+
+- A single hardware input uses the effect's default layout. The player
+  copies it into both inputs of a stereo effect.
+- A stereo pair feeds left and right separately. If the effect defaults to
+  mono input, the player tries stereo input with its default output first,
+  then with the other output width. For a mono-only input the player sends
+  the average of the two channels.
+- The hardware output is always a stereo pair. A mono plugin output plays
+  on both sides. Auxiliary inputs stay silent.
+
 ### Standalone toolbar
 
 The Windows ASIO editor shows a toolbar by default. Add `--no-toolbar` to
@@ -165,7 +182,7 @@ available from the window menu in both modes.
 - **Playing** shows the actual driver buffer size in frames and the sum of
   reported input and output latency in milliseconds. `N/A` means a driver
   value is missing. Plugin latency is separate in **Audio Settings**.
-- **IN** shows the selected input peak. **OUT** shows the higher of the two
+- **IN** shows the highest peak across the selected inputs. **OUT** shows the higher of the two
   outputs after monitor gain. Each segment represents 3 dB. The red indicator
   holds for about one second after a peak reaches full scale.
 - **Size** scales the editor and toolbar together from 75% to 300% for
@@ -185,7 +202,7 @@ available from the window menu in both modes.
 
 - **In-editor Audio Settings**: press `Alt+Space` and choose **Audio
   Settings...** from the editor window's system menu without stopping live
-  audio. Choose an exact ASIO driver, mono input channel, stereo hardware
+  audio. Choose an exact ASIO driver, a mono input or stereo pair, stereo hardware
   output pair (`1-2`, `3-4`, ...), and requested buffer frames, and inspect the
   live sample rate, actual driver buffer size, reported input/output/total
   latencies (explicitly shown as `Unavailable` when missing), and plugin

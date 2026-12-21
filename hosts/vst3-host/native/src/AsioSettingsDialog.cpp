@@ -105,7 +105,12 @@ namespace soundor::vst3host
             SettingsDialog* dialog = nullptr;
             bool ownerlessRecovery = false;
             bool updatingControls = false;
-            std::vector<int> inputValues;
+            struct Input
+            {
+                int first;
+                bool stereo;
+            };
+            std::vector<Input> inputValues;
             std::vector<int> outputPairStarts;
         };
 
@@ -130,14 +135,17 @@ namespace soundor::vst3host
                 return;
 
             int inputSel = -1;
-            for (int ch = 1; ch <= dev->maxInputChannels; ++ch)
+            const auto addInput = [&](int first, bool stereo, const std::wstring& label)
             {
-                const std::wstring label = L"Input " + std::to_wstring(ch);
                 SendMessageW(inputCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-                ctx.inputValues.push_back(ch);
-                if (ch == ctx.dialog->draft.input)
+                ctx.inputValues.push_back({ .first = first, .stereo = stereo });
+                if (first == ctx.dialog->draft.input && stereo == ctx.dialog->draft.stereoInput)
                     inputSel = static_cast<int>(ctx.inputValues.size()) - 1;
-            }
+            };
+            for (int ch = 1; ch <= dev->maxInputChannels; ++ch)
+                addInput(ch, false, L"Mono " + std::to_wstring(ch));
+            for (int ch = 1; ch < dev->maxInputChannels; ch += 2)
+                addInput(ch, true, L"Stereo " + std::to_wstring(ch) + L"-" + std::to_wstring(ch + 1));
             if (inputSel >= 0)
                 SendMessageW(inputCombo, CB_SETCURSEL, static_cast<WPARAM>(inputSel), 0);
 
@@ -199,6 +207,7 @@ namespace soundor::vst3host
             if (const auto* playing = std::get_if<Playing>(&playback))
             {
                 statusText = "Playing: " + playing->current.driver + " (in " + std::to_string(playing->current.input)
+                             + (playing->current.stereoInput ? "-" + std::to_string(playing->current.input + 1) : "")
                              + ", out " + std::to_string(playing->current.firstOutput) + "-"
                              + std::to_string(playing->current.firstOutput + 1) + ", req "
                              + std::to_string(playing->current.frames) + ")";
@@ -258,7 +267,8 @@ namespace soundor::vst3host
                 char plugBuf[128] {};
                 const double pluginMs =
                     report->rate > 0.0 ? (1000.0 * static_cast<double>(report->pluginSamples) / report->rate) : 0.0;
-                (void)std::snprintf(plugBuf, sizeof(plugBuf), "Plugin latency: %u samples (%.2f ms)",
+                (void)std::snprintf(plugBuf, sizeof(plugBuf), "Plugin: %d in / %d out | Latency: %u samples (%.2f ms)",
+                                    report->pluginInputs, report->pluginOutputs,
                                     static_cast<unsigned>(report->pluginSamples), pluginMs);
                 SetDlgItemTextW(hwnd, IDC_ASIO_PLUGIN_LATENCY, utf8ToWide(plugBuf).c_str());
             }
@@ -286,7 +296,11 @@ namespace soundor::vst3host
             HWND inputCombo = GetDlgItem(hwnd, IDC_ASIO_INPUT);
             const LRESULT inputSel = SendMessageW(inputCombo, CB_GETCURSEL, 0, 0);
             if (inputSel != CB_ERR && static_cast<size_t>(inputSel) < ctx.inputValues.size())
-                ctx.dialog->draft.input = ctx.inputValues[static_cast<size_t>(inputSel)];
+            {
+                const auto selected = ctx.inputValues[static_cast<size_t>(inputSel)];
+                ctx.dialog->draft.input = selected.first;
+                ctx.dialog->draft.stereoInput = selected.stereo;
+            }
 
             HWND outputCombo = GetDlgItem(hwnd, IDC_ASIO_OUTPUT);
             const LRESULT outputSel = SendMessageW(outputCombo, CB_GETCURSEL, 0, 0);

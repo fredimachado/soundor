@@ -253,8 +253,7 @@ namespace soundor::vst3host
             const bool ok = renderGuarded(
                 state->renderState, inputs, state->inputChannelIndex, outputs, frames, state->expectedGeneration,
                 []() noexcept { return SoundorAsioGeneration(); },
-                [state](std::span<const float> monoIn, std::span<float> outLeft,
-                        std::span<float> outRight) -> ProcessStatus
+                [state](InputChannels ins, std::span<float> outLeft, std::span<float> outRight) -> ProcessStatus
                 {
                     if (state->plugin == nullptr || ! state->live)
                         return ProcessStatus::failed;
@@ -270,9 +269,8 @@ namespace soundor::vst3host
                         return ProcessStatus::busy;
                     }
 
-                    const std::array ins { monoIn.data() };
                     const std::array outs { outLeft.data(), outRight.data() };
-                    return state->live->process(ins, outs, monoIn.size()) ? ProcessStatus::ok : ProcessStatus::failed;
+                    return state->live->process(ins, outs, outLeft.size()) ? ProcessStatus::ok : ProcessStatus::failed;
                 },
                 processedOk);
 
@@ -293,8 +291,6 @@ namespace soundor::vst3host
             setup.sampleRate = sampleRate;
             setup.blockSize = block;
             setup.processMode = Vst::kRealtime;
-            setup.inputs = { BusRequest { .arrangement = Vst::SpeakerArr::kMono, .active = true } };
-            setup.outputs = { BusRequest { .arrangement = Vst::SpeakerArr::kStereo, .active = true } };
             return setup;
         }
 
@@ -318,6 +314,7 @@ namespace soundor::vst3host
             bool paInitialized = false;
             bool streamStarted = false;
             PluginLifecycle pluginLifecycle {};
+            LiveLayout defaultLayout {};
             EventLoop::Id watchdogTimerId = 0;
             HWND editorHwnd = nullptr;
             AudioSettings lastRequestedSettings {};
@@ -441,6 +438,7 @@ namespace soundor::vst3host
                     state->expectedGeneration = attempt.startGeneration;
                     state->requestedFrames = static_cast<size_t>(settings.frames);
                     state->renderState.monitor = monitor ? &*monitor : nullptr;
+                    state->renderState.stereoInput = settings.stereoInput;
                     state->renderState.capacity = static_cast<size_t>(settings.frames);
                     state->renderState.gain = 0.0F;
                     state->inputChannelCount = static_cast<size_t>(selected.inputChannelCount);
@@ -513,10 +511,10 @@ namespace soundor::vst3host
 
                         auto verifyActiveWithEditor = [this](std::string& verifyError) -> bool
                         {
-                            if (! plugin || ! plugin->loaded() || ! plugin->active() || plugin->mainInputChannels() != 1
-                                || plugin->mainOutputChannels() != 2)
+                            if (! plugin || ! plugin->loaded() || ! plugin->active()
+                                || ! LiveLayout::current(*plugin).supported())
                             {
-                                verifyError = "plugin did not stay active in mono-to-stereo layout";
+                                verifyError = "plugin did not stay active with mono or stereo main buses";
                                 return false;
                             }
                             if (! plugin->editorOpen() || editorHwnd == nullptr)
@@ -530,7 +528,8 @@ namespace soundor::vst3host
                         bool unrecoverable = false;
                         const bool ready = pluginLifecycle.prepare(
                             report.rate, blockSize,
-                            [this, persistConfirmed](double sampleRate, int32 block, std::string& loadError) -> bool
+                            [this, persistConfirmed, &settings](double sampleRate, int32 block,
+                                                                std::string& loadError) -> bool
                             {
                                 PluginCallbacks callbacks;
                                 callbacks.standalone = true;
@@ -572,15 +571,17 @@ namespace soundor::vst3host
                                                          warning.c_str());
                                     }
                                 }
-                                if (! plugin->active() || plugin->mainInputChannels() != 1
-                                    || plugin->mainOutputChannels() != 2)
+                                defaultLayout = LiveLayout::current(*plugin);
+                                if (! plugin->active() || ! defaultLayout.supported())
                                 {
                                     loadError = "plugin \"" + plugin->name() + "\" negotiated "
                                                 + std::to_string(plugin->mainInputChannels()) + " input(s) and "
                                                 + std::to_string(plugin->mainOutputChannels())
-                                                + " output(s); active mono-to-stereo layout is required";
+                                                + " output(s); each main bus must be mono or stereo";
                                     return false;
                                 }
+                                if (settings.stereoInput && defaultLayout.inputs == 1)
+                                    defaultLayout.configure(*plugin, makeSetup(sampleRate, block), true);
                                 return true;
                             },
                             [this](std::string& editorError) -> bool
@@ -593,12 +594,12 @@ namespace soundor::vst3host
                                 }
                                 return true;
                             },
-                            [this](double sampleRate, int32 block, std::string&) -> bool
+                            [this, &settings](double sampleRate, int32 block, std::string&) -> bool
                             {
-                                plugin->configure(makeSetup(sampleRate, block));
+                                defaultLayout.configure(*plugin, makeSetup(sampleRate, block), settings.stereoInput);
                                 return true;
                             },
-                            verifyActiveWithEditor, unrecoverable, error);
+                            verifyActiveWithEditor, unrecoverable, error, settings.stereoInput);
 
                         if (! ready)
                         {
@@ -612,6 +613,8 @@ namespace soundor::vst3host
                         state->plugin = plugin.get();
 
                         attempt.report.pluginSamples = plugin->latencySamples();
+                        attempt.report.pluginInputs = plugin->mainInputChannels();
+                        attempt.report.pluginOutputs = plugin->mainOutputChannels();
                         return true;
                     }
                     catch (const std::exception& ex)
@@ -1060,7 +1063,7 @@ namespace soundor::vst3host
         callbacks.emit = [](const std::string&, const Json&) {};
         Plugin plugin(*loop, false, std::move(callbacks));
         plugin.load(bundle, "", "", makeSetup(44100, 128));
-        return plugin.active() && plugin.mainInputChannels() == 1 && plugin.mainOutputChannels() == 2 ? 0 : 2;
+        return plugin.active() && LiveLayout::current(plugin).supported() ? 0 : 2;
     }
 
     int runStandalone(const Restore& request, int defaultFrames)

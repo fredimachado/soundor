@@ -6,6 +6,47 @@
 
 namespace soundor::vst3host
 {
+    LiveLayout LiveLayout::current(const Plugin& plugin)
+    {
+        return { .inputs = plugin.mainInputChannels(), .outputs = plugin.mainOutputChannels() };
+    }
+
+    bool LiveLayout::supported() const
+    {
+        return (inputs == 1 || inputs == 2) && (outputs == 1 || outputs == 2);
+    }
+
+    void LiveLayout::configure(Plugin& plugin, Setup setup, bool stereoInput) const
+    {
+        const auto configure = [&](int in, int out)
+        {
+            setup.inputs = { BusRequest { .arrangement = in == 1 ? Vst::SpeakerArr::kMono : Vst::SpeakerArr::kStereo,
+                                          .active = true } };
+            setup.outputs = { BusRequest { .arrangement = out == 1 ? Vst::SpeakerArr::kMono : Vst::SpeakerArr::kStereo,
+                                           .active = true } };
+            plugin.configure(setup);
+        };
+        // Probe only with audio stopped. A fixed mono effect still gets both
+        // hardware channels via the downmix in process().
+        if (stereoInput && inputs == 1)
+        {
+            for (int out : { outputs, outputs == 1 ? 2 : 1 })
+            {
+                try
+                {
+                    configure(2, out);
+                    return;
+                }
+                catch (const Failure& error)
+                {
+                    if (error.code() != "unsupported-configuration" || ! plugin.active())
+                        throw;
+                }
+            }
+        }
+        configure(inputs, outputs);
+    }
+
     LiveProcess::Buses::Buses(const std::vector<Plugin::Bus>& layout, size_t capacity, bool directOutput)
         : buffers(layout.size()), pointers(layout.size()), samples(layout.size()), stride(capacity)
     {
@@ -18,11 +59,12 @@ namespace soundor::vst3host
         }
     }
 
-    bool LiveProcess::Buses::bind(const std::vector<Plugin::Bus>& layout, size_t channels, size_t frames)
+    bool LiveProcess::Buses::bind(const std::vector<Plugin::Bus>& layout, size_t frames)
     {
         // A plugin restart may have renegotiated the buses since preparation.
         if (layout.empty() || layout.size() != buffers.size() || ! layout.front().active
-            || channels != pointers.front().size() || frames == 0 || frames > stride)
+            || layout.front().type != Vst::kMain || pointers.front().empty() || pointers.front().size() > 2
+            || frames == 0 || frames > stride)
             return false;
 
         for (size_t i = 0; i < layout.size(); ++i)
@@ -81,12 +123,24 @@ namespace soundor::vst3host
 
     bool LiveProcess::process(std::span<const float* const> inputs, std::span<float* const> outputs, size_t frames)
     {
-        if (! inputs_.bind(plugin_.audioInputs_, inputs.size(), frames)
-            || ! outputs_.bind(plugin_.audioOutputs_, outputs.size(), frames))
+        if (inputs.empty() || inputs.size() > 2 || outputs.size() != 2 || ! inputs_.bind(plugin_.audioInputs_, frames)
+            || ! outputs_.bind(plugin_.audioOutputs_, frames))
             return false;
-        for (size_t ch = 0; ch < inputs.size(); ++ch)
-            std::copy_n(inputs[ch], frames, inputs_.pointers.front()[ch]);
-        std::ranges::copy(outputs, outputs_.pointers.front().begin());
+
+        const auto& in = inputs_.pointers.front();
+        if (in.size() == 1 && inputs.size() == 2)
+        {
+            for (size_t i = 0; i < frames; ++i)
+                in[0][i] = 0.5F * inputs[0][i] + 0.5F * inputs[1][i];
+        }
+        else
+        {
+            // Separate copies even for dual mono. The processor can write in place.
+            for (size_t ch = 0; ch < in.size(); ++ch)
+                std::copy_n(inputs[inputs.size() == 1 ? 0 : ch], frames, in[ch]);
+        }
+        auto& out = outputs_.pointers.front();
+        std::copy_n(outputs.begin(), out.size(), out.begin());
         if (! collectEdits())
             return false;
 
@@ -105,6 +159,8 @@ namespace soundor::vst3host
         data.processContext = &context;
         if (plugin_.processor_->process(data) != Steinberg::kResultOk)
             return false;
+        if (out.size() == 1)
+            std::copy_n(outputs[0], frames, outputs[1]);
         plugin_.continuousSamples_ += data.numSamples;
         if (transport_.playing)
             transport_.samplePosition += data.numSamples;

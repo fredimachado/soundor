@@ -91,11 +91,17 @@ namespace soundor::vst3host
             return true;
         }
 
+        bool validInput(int first, bool stereo) noexcept
+        {
+            return first >= minAsioInput && first <= maxAsioInput
+                   && (! stereo || (first % 2 == 1 && first < maxAsioInput));
+        }
+
         void validateSettingsForSave(const AudioSettings& settings)
         {
             if (settings.driver.empty() || ! isValidUtf8WithoutNul(settings.driver))
                 throw std::invalid_argument("ASIO driver name must be non-empty valid UTF-8 without NUL");
-            if (settings.input < minAsioInput || settings.input > maxAsioInput)
+            if (! validInput(settings.input, settings.stereoInput))
                 throw std::invalid_argument("input channel is out of range");
             if (settings.firstOutput < 1 || settings.firstOutput > maxAsioInput - 1 || (settings.firstOutput % 2) != 1)
                 throw std::invalid_argument("firstOutput must be an odd positive stereo pair start");
@@ -221,13 +227,13 @@ namespace soundor::vst3host
     }
 
     SelectedAsioDevice selectAsioDevice(std::span<const AsioDeviceDescriptor> devices, std::string_view driverName,
-                                        int oneBasedInput)
+                                        int oneBasedInput, bool stereoInput)
     {
         if (driverName.empty())
             throw std::invalid_argument("ASIO driver name must not be empty");
-        if (oneBasedInput < minAsioInput || oneBasedInput > maxAsioInput)
-            throw std::invalid_argument("input channel must be between " + std::to_string(minAsioInput) + " and "
-                                        + std::to_string(maxAsioInput));
+        if (! validInput(oneBasedInput, stereoInput))
+            throw std::invalid_argument("Invalid input channel or stereo pair start");
+        const int lastInput = oneBasedInput + (stereoInput ? 1 : 0);
 
         const AsioDeviceDescriptor* match = nullptr;
         size_t matchCount = 0;
@@ -258,10 +264,10 @@ namespace soundor::vst3host
 
         if (match->index < 0)
             throw std::runtime_error("ASIO driver \"" + std::string(driverName) + "\" has an invalid device index");
-        if (match->maxInputChannels < oneBasedInput)
+        if (match->maxInputChannels < lastInput)
             throw std::runtime_error("ASIO driver \"" + std::string(driverName) + "\" has only "
                                      + std::to_string(match->maxInputChannels) + " input channel(s); requested input "
-                                     + std::to_string(oneBasedInput));
+                                     + std::to_string(lastInput));
         if (match->maxOutputChannels < 2)
             throw std::runtime_error("ASIO driver \"" + std::string(driverName) + "\" has only "
                                      + std::to_string(match->maxOutputChannels)
@@ -270,7 +276,7 @@ namespace soundor::vst3host
         SelectedAsioDevice selected;
         selected.index = match->index;
         selected.name = match->name;
-        selected.inputChannelCount = std::max(oneBasedInput, std::min(match->maxInputChannels, 2));
+        selected.inputChannelCount = std::max(lastInput, std::min(match->maxInputChannels, 2));
         selected.outputChannelCount = 2;
         selected.inputChannelIndex = static_cast<size_t>(oneBasedInput - 1);
         return selected;
@@ -334,10 +340,10 @@ namespace soundor::vst3host
             return Invalid { .error = "settings root must be a JSON object" };
 
         const auto& obj = parsed.asObject();
-        if (obj.size() != 5)
-            return Invalid {
-                .error = "settings object must contain exactly version, driver, input, firstOutput, and frames"
-            };
+        // Existing v1 files contain a single input channel.
+        const Json* stereo = parsed.find("stereoInput");
+        if (obj.size() != (stereo ? 6U : 5U) || (stereo && ! stereo->isBool()))
+            return Invalid { .error = "unexpected settings fields or invalid stereoInput flag" };
 
         const Json* versionVal = parsed.find("version");
         const Json* driverVal = parsed.find("driver");
@@ -359,8 +365,11 @@ namespace soundor::vst3host
 
         AudioSettings settings;
         settings.driver = driverVal->asString();
+        settings.stereoInput = stereo && stereo->asBool();
         if (! extractStrictInt(*inputVal, minAsioInput, maxAsioInput, settings.input))
             return Invalid { .error = "settings input must be an integer between 1 and 1024" };
+        if (! validInput(settings.input, settings.stereoInput))
+            return Invalid { .error = "stereo input must start on an odd channel" };
         if (! extractStrictInt(*firstOutputVal, 1, maxAsioInput - 1, settings.firstOutput)
             || (settings.firstOutput % 2) != 1)
             return Invalid { .error = "settings firstOutput must be an odd positive integer" };
@@ -380,6 +389,8 @@ namespace soundor::vst3host
         json.set("version", 1);
         json.set("driver", settings.driver);
         json.set("input", settings.input);
+        if (settings.stereoInput)
+            json.set("stereoInput", true);
         json.set("firstOutput", settings.firstOutput);
         json.set("frames", settings.frames);
         const std::string payload = json.dump() + '\n';
@@ -397,7 +408,10 @@ namespace soundor::vst3host
         if (request.driver.has_value())
             result.driver = *request.driver;
         if (request.input.has_value())
+        {
             result.input = *request.input;
+            result.stereoInput = false;
+        }
         if (request.frames.has_value())
             result.frames = *request.frames;
         return result;
@@ -475,14 +489,14 @@ namespace soundor::vst3host
     {
         if (draft.frames < minAsioFrames || draft.frames > maxAsioFrames)
             return false;
-        if (draft.input < minAsioInput || draft.input > maxAsioInput)
+        if (! validInput(draft.input, draft.stereoInput))
             return false;
         if (draft.firstOutput < 1 || (draft.firstOutput % 2) != 1)
             return false;
         const AsioDeviceDescriptor* dev = findUniqueAsioDevice(devices, draft.driver);
         if (dev == nullptr || dev->index < 0)
             return false;
-        return dev->maxInputChannels >= draft.input && dev->maxOutputChannels >= 2
+        return dev->maxInputChannels >= draft.input + (draft.stereoInput ? 1 : 0) && dev->maxOutputChannels >= 2
                && draft.firstOutput <= dev->maxOutputChannels - 1;
     }
 
@@ -709,7 +723,7 @@ namespace soundor::vst3host
         {
             if (candidate.frames < minAsioFrames || candidate.frames > maxAsioFrames)
                 throw std::invalid_argument("frames must be between 16 and 16384");
-            selected = selectAsioDevice(devices_, candidate.driver, candidate.input);
+            selected = selectAsioDevice(devices_, candidate.driver, candidate.input, candidate.stereoInput);
             const AsioDeviceDescriptor* descriptor = findUniqueAsioDevice(devices_, candidate.driver);
             if (descriptor == nullptr)
                 throw std::runtime_error("ASIO driver \"" + candidate.driver + "\" was not found");
@@ -842,7 +856,7 @@ namespace soundor::vst3host
             {
                 if (candidate.frames < minAsioFrames || candidate.frames > maxAsioFrames)
                     throw std::invalid_argument("frames must be between 16 and 16384");
-                (void)selectAsioDevice(devices_, candidate.driver, candidate.input);
+                (void)selectAsioDevice(devices_, candidate.driver, candidate.input, candidate.stereoInput);
                 const AsioDeviceDescriptor* descriptor = findUniqueAsioDevice(devices_, candidate.driver);
                 if (descriptor == nullptr)
                     throw std::runtime_error("ASIO driver \"" + candidate.driver + "\" was not found");
