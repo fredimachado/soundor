@@ -348,13 +348,12 @@ namespace soundor::vst3host
         ImGui::TextUnformatted(backend);
         ImGui::Spacing();
         ImGui::TextUnformatted("Audio interface");
-        if (ImGui::BeginCombo("##device", draft_.driver.empty() ? "Select interface" : draft_.driver.c_str()))
+        if (picker_.begin("##device", draft_.driver.empty() ? "Select interface" : draft_.driver.c_str()))
         {
             for (const auto& device : devices_)
             {
                 ImGui::PushID(device.index);
-                if (ImGui::Selectable(device.name.c_str(), device.name == draft_.driver)
-                    && device.name != draft_.driver)
+                if (picker_.item(device.name.c_str(), device.name == draft_.driver) && device.name != draft_.driver)
                 {
                     draft_.driver = device.name;
                     draft_.input = 1;
@@ -363,39 +362,38 @@ namespace soundor::vst3host
                 }
                 ImGui::PopID();
             }
-            ImGui::EndCombo();
+            picker_.end();
         }
         const auto* device = selected();
         if (device)
         {
             ImGui::TextUnformatted("Input");
-            if (ImGui::BeginCombo("##in", channels(draft_.input, draft_.stereoInput).c_str()))
+            if (picker_.begin("##in", channels(draft_.input, draft_.stereoInput).c_str()))
             {
                 for (const bool pair : { false, true })
                     for (int i = 1; i + (pair ? 1 : 0) <= device->inputs; i += pair ? 2 : 1)
-                        if (ImGui::Selectable(channels(i, pair).c_str(),
-                                              draft_.input == i && draft_.stereoInput == pair))
+                        if (picker_.item(channels(i, pair).c_str(), draft_.input == i && draft_.stereoInput == pair))
                         {
                             draft_.input = i;
                             draft_.stereoInput = pair;
                         }
-                ImGui::EndCombo();
+                picker_.end();
             }
             ImGui::TextUnformatted("Output");
-            if (ImGui::BeginCombo("##out", channels(draft_.firstOutput, true).c_str()))
+            if (picker_.begin("##out", channels(draft_.firstOutput, true).c_str()))
             {
                 for (int i = 1; i < device->outputs; i += 2)
-                    if (ImGui::Selectable(channels(i, true).c_str(), draft_.firstOutput == i))
+                    if (picker_.item(channels(i, true).c_str(), draft_.firstOutput == i))
                         draft_.firstOutput = i;
-                ImGui::EndCombo();
+                picker_.end();
             }
             ImGui::TextUnformatted("Buffer (frames)");
-            if (ImGui::BeginCombo("##buffer", std::to_string(draft_.frames).c_str()))
+            if (picker_.begin("##buffer", std::to_string(draft_.frames).c_str()))
             {
                 for (int frames : { 32, 64, 96, 128, 192, 256, 512, 1024 })
-                    if (ImGui::Selectable(std::to_string(frames).c_str(), draft_.frames == frames))
+                    if (picker_.item(std::to_string(frames).c_str(), draft_.frames == frames))
                         draft_.frames = frames;
-                ImGui::EndCombo();
+                picker_.end();
             }
 #if defined(__linux__)
             ImGui::TextUnformatted("ALSA periods (requested)");

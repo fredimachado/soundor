@@ -59,6 +59,10 @@ the editor. The player uses the device's default sample rate. The buffer
 size controls the processing block and the device may use a different
 hardware period.
 
+On macOS, click a field to expand its choices inside the panel. Click a
+value to select it and close the list. Scroll within long lists to see
+more devices or channels.
+
 On Linux, **ALSA periods** requests two periods for lower latency, three
 by default, or four for more buffering. Select **Apply** after changing it.
 The player remembers the choice once audio runs. If buffer errors increase,

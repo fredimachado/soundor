@@ -4,6 +4,7 @@ on:
     paths:
       - 'hosts/vst3-host/native/src/NativeAudio.*'
       - 'hosts/vst3-host/native/src/NativePlayer.cpp'
+      - 'hosts/vst3-host/native/src/AudioPicker.h'
       - 'hosts/vst3-host/native/src/AsioCore.*'
       - 'hosts/vst3-host/native/tests/asio/**'
       - 'hosts/vst3-host/native/tests/fixtures/TestPcm.c'
@@ -51,5 +52,5 @@ jobs:
           cmake -S . -B build/native-player -G Ninja -DCMAKE_BUILD_TYPE=Release -DSOUNDOR_NATIVE_PLAYER=ON -DSOUNDOR_VST3_HOST_BUILD_TESTS=ON -DSOUNDOR_VST3_HOST_WARNINGS_AS_ERRORS=ON
       - name: Build standalone and tests
         run: |
-          cmake --build build/native-player --target soundor-standalone soundor_vst3_host_live_test soundor_vst3_host_asio_test
-          ctest --test-dir build/native-player --output-on-failure -R 'host_(live|asio|alsa)_test'
+          cmake --build build/native-player --target soundor-standalone soundor_vst3_host_live_test soundor_vst3_host_asio_test soundor_vst3_host_picker_test
+          ctest --test-dir build/native-player --output-on-failure -R 'host_(live|asio|alsa|picker)_test'

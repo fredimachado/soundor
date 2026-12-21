@@ -2,6 +2,7 @@
 #pragma once
 
 #include "AsioCore.h"
+#include "AudioPicker.h"
 #include "HostInterface.h"
 #include "LiveProcess.h"
 
@@ -55,6 +56,11 @@ namespace soundor::vst3host
         const LiveLayout layout_;
         std::filesystem::path file_;
         std::vector<Device> devices_;
+#if defined(__APPLE__)
+        AudioPicker picker_ { true };
+#else
+        AudioPicker picker_ { false };
+#endif
         AudioSettings draft_;
         AudioSettings active_;
         Command command_ = Command::none;

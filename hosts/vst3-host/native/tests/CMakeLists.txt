@@ -130,6 +130,12 @@ list(FILTER fixture_sources INCLUDE REGEX "public\\.sdk")
 set_source_files_properties(${fixture_sources} PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
 if((WIN32 AND SOUNDOR_VST3_HOST_ASIO) OR SOUNDOR_NATIVE_PLAYER)
+  add_executable(soundor_vst3_host_picker_test asio/AudioPickerTests.cpp)
+  target_include_directories(soundor_vst3_host_picker_test PRIVATE ../src)
+  target_link_libraries(soundor_vst3_host_picker_test PRIVATE soundor_imgui)
+  soundor_vst3_host_warnings(soundor_vst3_host_picker_test)
+  add_test(NAME soundor_vst3_host_picker_test COMMAND soundor_vst3_host_picker_test)
+
   add_executable(soundor_vst3_host_live_test
     asio/LiveProcessTests.cpp
     ../src/LiveProcess.cpp
