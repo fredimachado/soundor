@@ -48,7 +48,7 @@ jobs:
       - name: Build standalone and tests
         run: |
           cmake --build build/native-player --target soundor-standalone soundor_vst3_host_live_test soundor_vst3_host_asio_test
-          ctest --test-dir build/native-player --output-on-failure -R 'host_(live|asio)_test'
+          ctest --test-dir build/native-player --output-on-failure -R 'host_(live|asio|alsa)_test'
       - name: Package a trusted public test plugin
         run: |
           mkdir -p build/input

@@ -668,8 +668,11 @@ namespace
         saveSettings(pairFile, pair);
         const auto savedPair = readSettings(pairFile);
         CHECK(std::get<AudioSettings>(savedPair) == pair);
-        CHECK(resolve(Restore { .bundle = "effect" }, savedPair) == pair);
-        const auto overrideInput = resolve(Restore { .bundle = "effect", .input = 2 }, savedPair);
+        Restore request;
+        request.bundle = "effect";
+        CHECK(resolve(request, savedPair) == pair);
+        request.input = 2;
+        const auto overrideInput = resolve(request, savedPair);
         CHECK(! overrideInput.stereoInput && overrideInput.input == 2);
         CHECK(throws<std::invalid_argument>(
             [&] { saveSettings(pairFile, AudioSettings { .driver = "A", .input = 2, .stereoInput = true }); }));

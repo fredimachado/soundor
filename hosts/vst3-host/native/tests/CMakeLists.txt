@@ -147,7 +147,15 @@ if((WIN32 AND SOUNDOR_VST3_HOST_ASIO) OR SOUNDOR_NATIVE_PLAYER)
     target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopMac.mm)
     target_link_libraries(soundor_vst3_host_live_test PRIVATE "-framework Cocoa")
   else()
-    target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopLinux.cpp)
+    target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopLinux.cpp ../src/NativeAudio.cpp
+      ../src/AsioCore.cpp ../src/SessionStorage.cpp)
+    target_compile_definitions(soundor_vst3_host_live_test PRIVATE SOUNDOR_STANDALONE_FRAMES=128 SOUNDOR_STANDALONE_TOOLBAR=1)
+    target_link_libraries(soundor_vst3_host_live_test PRIVATE portaudio soundor_imgui SDL3::SDL3-static)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/null.conf" "pcm.soundor_test { type null }\n")
+    add_test(NAME soundor_vst3_host_alsa_test COMMAND soundor_vst3_host_live_test "${bundle}"
+      "${CMAKE_CURRENT_BINARY_DIR}/routing.json")
+    set_tests_properties(soundor_vst3_host_alsa_test PROPERTIES
+      ENVIRONMENT "ALSA_CONFIG_PATH=${CMAKE_CURRENT_BINARY_DIR}/null.conf" TIMEOUT 15)
   endif()
   soundor_vst3_host_warnings(soundor_vst3_host_live_test)
   add_dependencies(soundor_vst3_host_live_test SoundorHostFixtures)

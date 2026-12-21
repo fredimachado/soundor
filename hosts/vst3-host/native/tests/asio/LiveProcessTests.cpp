@@ -1,5 +1,10 @@
 // Real VST3 processing with a fixture. No audio device or editor required.
 #include "LiveProcess.h"
+#if defined(__linux__)
+    #include "NativeAudio.h"
+
+    #include <thread>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -46,7 +51,7 @@ int main(int argc, char** argv)
 try
 {
     using namespace soundor::vst3host;
-    require(argc == 2, "expected the fixture bundle path");
+    require(argc == 2 || argc == 3, "expected the fixture bundle path");
     auto loop = EventLoop::create(false);
     PluginCallbacks callbacks;
     callbacks.emit = [](const std::string&, const Json&) {};
@@ -54,8 +59,33 @@ try
     Setup setup;
     constexpr size_t capacity = 128;
     setup.blockSize = capacity;
-    setup.inputs = { std::nullopt, BusRequest { .active = true } };
+    setup.inputs = { std::nullopt, BusRequest { .arrangement = std::nullopt, .active = true } };
     plugin.load(argv[1], "Fixture Gain", "", setup);
+#if defined(__linux__)
+    if (argc == 3)
+    {
+        // The CTest environment supplies one named, hardware-free ALSA PCM.
+        const std::filesystem::path file(argv[2]);
+        for (bool stereo : { false, true })
+        {
+            AudioSettings saved {
+                .driver = "soundor_test", .input = stereo ? 1 : 2, .frames = 128, .stereoInput = stereo
+            };
+            saveSettings(file, saved);
+            NativeAudio audio(plugin, file);
+            audio.initialize();
+            for (int n = 0; n < 200 && ! audio.confirmed(); ++n)
+            {
+                audio.poll();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            audio.stop();
+            require(audio.confirmed(), "ALSA null device did not process any audio");
+            require(std::get<AudioSettings>(readSettings(file)) == saved, "ALSA routing changed");
+        }
+        return 0;
+    }
+#endif
     LiveProcess live(plugin);
 
     std::array<float, capacity> left {}, right {}, outLeft {}, outRight {};
