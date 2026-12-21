@@ -968,8 +968,8 @@ namespace
                 [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
                     ++processCalls;
-                    std::fill(l.begin(), l.end(), 1.0F);
-                    std::fill(r.begin(), r.end(), 1.0F);
+                    std::ranges::fill(l, 1.0F);
+                    std::ranges::fill(r, 1.0F);
                     return ProcessStatus::ok;
                 },
                 processedOk));
@@ -985,8 +985,8 @@ namespace
                 state, ins, 0, outs, 4, 5UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
                 [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
-                    std::fill(l.begin(), l.end(), 0.8F);
-                    std::fill(r.begin(), r.end(), 0.8F);
+                    std::ranges::fill(l, 0.8F);
+                    std::ranges::fill(r, 0.8F);
                     gen.store(6, std::memory_order_release);
                     return ProcessStatus::ok;
                 },
@@ -1003,8 +1003,8 @@ namespace
                 state, ins, 0, outs, 4, 6UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
                 [&](std::span<const float>, std::span<float> l, std::span<float> r) -> ProcessStatus
                 {
-                    std::fill(l.begin(), l.end(), 0.5F);
-                    std::fill(r.begin(), r.end(), -0.5F);
+                    std::ranges::fill(l, 0.5F);
+                    std::ranges::fill(r, -0.5F);
                     return ProcessStatus::ok;
                 },
                 processedOk));
@@ -2559,6 +2559,100 @@ namespace
             CHECK(! closedActions.canApply);
             CHECK(! closedActions.canRetry);
             CHECK(! closedActions.canOpenPanel);
+        }
+
+        // 5. Ownerless recovery Cancel/close while Starting latches exit (never enters loop or saves),
+        //    DialogBox failure latches exit, confirmed Playing dismissal does not exit, and ordinary
+        //    owned settings Cancel does not exit.
+        {
+            const AudioSettings initial { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 1, .frames = 128 };
+
+            // 5a: Ownerless Cancel while Starting latches exit and blocks later confirmation/save.
+            {
+                FakeAsioEnv env;
+                AsioSessionController controller(env.makeHooks(true));
+                controller.apply(initial);
+                CHECK(std::holds_alternative<Starting>(controller.playback()));
+
+                applySettingsDialogDismiss(true, true, false, controller);
+                CHECK(controller.exitRequested());
+
+                // Even if audio block arrives before shutdown unwinds, tick must NOT confirm or save.
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+                controller.tick();
+                CHECK(! std::holds_alternative<Playing>(controller.playback()));
+                CHECK(env.saveCalls == 0);
+
+                const SessionFinish done = finishAsioSession(controller, 1);
+                CHECK(! done.preservePlayer);
+                CHECK(done.exitCode == 1);
+                CHECK(std::holds_alternative<Closed>(controller.playback()));
+            }
+
+            // 5b: Ownerless Cancel while Starting where shutdown() itself fails stop -> Preserved after shutdown.
+            {
+                FakeAsioEnv env;
+                AsioSessionController controller(env.makeHooks(true));
+                controller.apply(initial);
+                CHECK(std::holds_alternative<Starting>(controller.playback()));
+                applySettingsDialogDismiss(true, true, false, controller);
+                CHECK(controller.exitRequested());
+
+                // Stop fails during recovery shutdown -> finishAsioSession MUST report preservePlayer == true
+                // AFTER shutdown() and must NOT destroy callback state or plugin.
+                env.failStop = true;
+                const SessionFinish done = finishAsioSession(controller, 1);
+                CHECK(done.preservePlayer);
+                CHECK(done.exitCode != 0);
+                CHECK(std::holds_alternative<Preserved>(controller.playback()));
+                CHECK(env.destroyStateCalls == 0);
+                CHECK(env.pluginLoaded);
+                CHECK(env.paInitialized);
+            }
+
+            // 5c: Ownerless DialogBoxParamW failure latches exit.
+            {
+                FakeAsioEnv env;
+                AsioSessionController controller(env.makeHooks(false));
+                controller.setIdleError("invalid settings");
+                applySettingsDialogDismiss(true, true, true, controller);
+                CHECK(controller.exitRequested());
+                const SessionFinish done = finishAsioSession(controller, 1);
+                CHECK(! done.preservePlayer);
+                CHECK(done.exitCode == 1);
+            }
+
+            // 5d: Ownerless confirmed Playing automatic dismissal (IDOK) keeps session running.
+            {
+                FakeAsioEnv env;
+                AsioSessionController controller(env.makeHooks(true));
+                controller.apply(initial);
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+                controller.tick();
+                CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+                applySettingsDialogDismiss(true, false, false, controller);
+                CHECK(! controller.exitRequested());
+                const SessionFinish done = finishAsioSession(controller, 0);
+                CHECK(! done.preservePlayer);
+                CHECK(done.exitCode == 0);
+            }
+
+            // 5e: Ordinary owned settings Cancel while Playing or Starting does NOT exit.
+            {
+                FakeAsioEnv env;
+                AsioSessionController controller(env.makeHooks(false));
+                controller.apply(initial);
+                applySettingsDialogDismiss(false, true, false, controller);
+                CHECK(! controller.exitRequested());
+                env.state->stats.processedBlocks.fetch_add(1, std::memory_order_release);
+                controller.tick();
+                CHECK(std::holds_alternative<Playing>(controller.playback()));
+
+                applySettingsDialogDismiss(false, true, false, controller);
+                CHECK(! controller.exitRequested());
+                controller.shutdown();
+            }
         }
     }
 

@@ -973,16 +973,26 @@ namespace soundor::vst3host
             player->lastRequestedSettings = initial;
             player->init(persistConfirmed);
 
-            auto handlePreservedExit = [&]() -> std::optional<int>
+            auto finish = [&](int fallbackExitCode) -> int
             {
-                if (! std::holds_alternative<Preserved>(player->controller->playback())
-                    && ! player->controller->result().preservedCallbackResources)
-                    return std::nullopt;
-                const AsioSessionResult result = player->controller->result();
-                if (! result.error.empty())
-                    std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
-                retainPreservedPlayer(std::move(player));
-                return result.exitCode != 0 ? result.exitCode : 1;
+                const SessionFinish done = finishAsioSession(*player->controller, fallbackExitCode);
+                if (! done.error.empty())
+                    std::fprintf(stderr, "soundor-vst3-host: %s\n", done.error.c_str());
+                if (done.preservePlayer)
+                {
+                    retainPreservedPlayer(std::move(player));
+                    return done.exitCode != 0 ? done.exitCode : 1;
+                }
+                return done.exitCode;
+            };
+
+            auto runOwnerlessRecovery = [&]() -> bool
+            {
+                SettingsDialog dialog { .draft = initial, .live = std::nullopt };
+                showSettings(nullptr, *player->controller, dialog);
+                return ! player->controller->exitRequested() && player->plugin != nullptr
+                       && player->pluginLifecycle.stage == PluginAcquireStage::ready
+                       && std::holds_alternative<Playing>(player->controller->playback());
             };
 
             if (initialInvalidError.has_value())
@@ -991,48 +1001,29 @@ namespace soundor::vst3host
                 player->controller->setIdleError(*initialInvalidError);
                 std::fprintf(stderr, "soundor-vst3-host: saved ASIO settings invalid: %s\n",
                              initialInvalidError->c_str());
-                SettingsDialog dialog { .draft = initial, .live = std::nullopt };
-                showSettings(nullptr, *player->controller, dialog);
-                if (const auto code = handlePreservedExit(); code.has_value())
-                    return *code;
-                if (player->controller->exitRequested() || ! player->plugin
-                    || std::holds_alternative<Idle>(player->controller->playback()))
-                {
-                    player->controller->shutdown();
-                    return 1;
-                }
+                if (! runOwnerlessRecovery())
+                    return finish(1);
             }
             else
             {
                 player->controller->apply(initial);
-                if (const auto code = handlePreservedExit(); code.has_value())
-                    return *code;
+                if (std::holds_alternative<Preserved>(player->controller->playback())
+                    || player->controller->result().preservedCallbackResources || player->controller->exitRequested())
+                {
+                    return finish(1);
+                }
                 if (const auto* idle = std::get_if<Idle>(&player->controller->playback()))
                 {
                     std::fprintf(stderr, "soundor-vst3-host: %s\n", idle->error.c_str());
-                    SettingsDialog dialog { .draft = initial, .live = std::nullopt };
-                    showSettings(nullptr, *player->controller, dialog);
-                    if (const auto code = handlePreservedExit(); code.has_value())
-                        return *code;
-                    if (player->controller->exitRequested() || ! player->plugin
-                        || std::holds_alternative<Idle>(player->controller->playback()))
-                    {
-                        player->controller->shutdown();
-                        return 1;
-                    }
+                    if (! runOwnerlessRecovery())
+                        return finish(1);
                 }
             }
 
             if (! player->controller->exitRequested())
                 player->loop->run();
 
-            player->controller->shutdown();
-            const AsioSessionResult result = player->controller->result();
-            if (! result.error.empty())
-                std::fprintf(stderr, "soundor-vst3-host: %s\n", result.error.c_str());
-            if (const auto code = handlePreservedExit(); code.has_value())
-                return *code;
-            return result.exitCode;
+            return finish(0);
         }
     } // namespace
 

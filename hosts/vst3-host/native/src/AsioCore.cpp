@@ -1043,48 +1043,49 @@ namespace soundor::vst3host
                 enterPreserved("ASIO backend entered preserved state during control panel");
                 return true;
             }
-            if (! active_.has_value())
-            {
-                notifyStateChanged();
-                return true;
-            }
             return false;
         };
 
-        auto checkAtomicSignals = [&]() -> bool
+        auto checkAtomicSignals = [&](const AsioAttempt& attempt) -> bool
         {
             if (panelInvalidated_ || panelFatal_)
                 return true;
-            if (hooks_.generation && hooks_.generation() != active_->startGeneration)
+            if (hooks_.generation && hooks_.generation() != attempt.startGeneration)
                 return true;
-            if (active_->stats != nullptr && active_->stats->fatalError.load(std::memory_order_acquire))
+            if (attempt.stats != nullptr && attempt.stats->fatalError.load(std::memory_order_acquire))
                 return true;
             return false;
         };
 
-        if (abortIfExitedOrPreserved())
+        if (abortIfExitedOrPreserved() || ! active_.has_value())
+        {
+            if (! exitLatched_ && ! shutdownDone_ && ! std::holds_alternative<Preserved>(playback_))
+                notifyStateChanged();
             return;
+        }
 
-        bool needsReopen = checkAtomicSignals();
+        bool needsReopen = checkAtomicSignals(*active_);
         if (! needsReopen && hooks_.isStreamActive)
         {
             const auto streamActive = hooks_.isStreamActive();
-            if (abortIfExitedOrPreserved())
+            if (abortIfExitedOrPreserved() || ! active_.has_value())
                 return;
-            if (! streamActive.has_value() || ! *streamActive || checkAtomicSignals())
+            if (! streamActive.has_value() || ! *streamActive || checkAtomicSignals(*active_))
                 needsReopen = true;
         }
 
+        if (! active_.has_value())
+            return;
         double queriedRate = active_->report.rate;
         bool hasQueriedRate = false;
         if (! needsReopen && hooks_.queryLiveRate)
         {
             double liveRate = 0.0;
             const bool rateOk = hooks_.queryLiveRate(liveRate);
-            if (abortIfExitedOrPreserved())
+            if (abortIfExitedOrPreserved() || ! active_.has_value())
                 return;
             if (! rateOk || ! std::isfinite(liveRate) || liveRate <= 0.0
-                || std::fabs(liveRate - active_->report.rate) > 1e-3 || checkAtomicSignals())
+                || std::fabs(liveRate - active_->report.rate) > 1e-3 || checkAtomicSignals(*active_))
             {
                 needsReopen = true;
             }
@@ -1097,7 +1098,7 @@ namespace soundor::vst3host
 
         if (needsReopen)
         {
-            if (active_->stats != nullptr)
+            if (active_.has_value() && active_->stats != nullptr)
                 active_->stats->muted.store(true, std::memory_order_release);
             if (! teardownActiveAttempt(false))
                 return;
@@ -1107,14 +1108,16 @@ namespace soundor::vst3host
             return;
         }
 
+        if (! active_.has_value())
+            return;
         if (hasQueriedRate)
             active_->report.rate = queriedRate;
         if (hooks_.refreshLiveReport)
         {
             hooks_.refreshLiveReport(active_->report);
-            if (abortIfExitedOrPreserved())
+            if (abortIfExitedOrPreserved() || ! active_.has_value())
                 return;
-            if (checkAtomicSignals())
+            if (checkAtomicSignals(*active_))
             {
                 if (active_->stats != nullptr)
                     active_->stats->muted.store(true, std::memory_order_release);
@@ -1126,6 +1129,8 @@ namespace soundor::vst3host
                 return;
             }
         }
+        if (! active_.has_value())
+            return;
         const uint64_t now = hooks_.nowMs ? hooks_.nowMs() : 0;
         active_->lastProgressAtMs = now;
         if (active_->stats != nullptr)
@@ -1339,5 +1344,30 @@ namespace soundor::vst3host
         if (hooks_.uninitOle)
             hooks_.uninitOle();
         playback_ = Closed {};
+    }
+
+    SessionFinish finishAsioSession(AsioSessionController& controller, int fallbackExitCode)
+    {
+        controller.shutdown();
+        const AsioSessionResult result = controller.result();
+        const bool preserve =
+            std::holds_alternative<Preserved>(controller.playback()) || result.preservedCallbackResources;
+        int code = result.exitCode;
+        if (code == 0)
+            code = preserve ? 1 : fallbackExitCode;
+        return SessionFinish {
+            .exitCode = code,
+            .preservePlayer = preserve,
+            .error = result.error,
+        };
+    }
+
+    void applySettingsDialogDismiss(bool ownerlessRecovery, bool dismissedByCancel, bool dialogFailed,
+                                    AsioSessionController& controller)
+    {
+        if (! ownerlessRecovery)
+            return;
+        if (dialogFailed || dismissedByCancel || ! std::holds_alternative<Playing>(controller.playback()))
+            controller.requestClose();
     }
 } // namespace soundor::vst3host

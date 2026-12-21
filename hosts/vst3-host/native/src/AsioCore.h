@@ -603,4 +603,23 @@ namespace soundor::vst3host
                                                      std::string_view driverName) noexcept;
     bool isDraftValid(const AudioSettings& draft, std::span<const AsioDeviceDescriptor> devices) noexcept;
     DialogActions dialogActions(const AsioSessionController& controller, const AudioSettings& draft) noexcept;
+
+    struct SessionFinish
+    {
+        int exitCode = 0;
+        bool preservePlayer = false;
+        std::string error;
+    };
+
+    /** Unified terminal finish for all session exit paths (including startup
+        and ownerless recovery). Runs shutdown() first and checks Preserved
+        afterward so a shutdown-time stop/close failure always preserves the
+        heap player instead of destroying it. */
+    SessionFinish finishAsioSession(AsioSessionController& controller, int fallbackExitCode);
+
+    /** Applies modal settings dialog dismissal policy. Ownerless Cancel,
+        close, DialogBox failure, or dismissal prior to confirmed Playing
+        latches exit; ordinary owned settings Cancel retains the editor. */
+    void applySettingsDialogDismiss(bool ownerlessRecovery, bool dismissedByCancel, bool dialogFailed,
+                                    AsioSessionController& controller);
 } // namespace soundor::vst3host

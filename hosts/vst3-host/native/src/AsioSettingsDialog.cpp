@@ -418,6 +418,8 @@ namespace soundor::vst3host
                     {
                         if (! dialogActions(*ctx->controller, ctx->dialog->draft).canCancel)
                             return TRUE;
+                        if (ctx->ownerlessRecovery)
+                            ctx->controller->requestClose();
                         EndDialog(hwnd, IDCANCEL);
                         return TRUE;
                     }
@@ -428,6 +430,8 @@ namespace soundor::vst3host
                 {
                     if (ctx != nullptr && ! dialogActions(*ctx->controller, ctx->dialog->draft).canCancel)
                         return TRUE;
+                    if (ctx != nullptr && ctx->ownerlessRecovery)
+                        ctx->controller->requestClose();
                     EndDialog(hwnd, IDCANCEL);
                     return TRUE;
                 }
@@ -482,7 +486,9 @@ namespace soundor::vst3host
             ~ActiveCtxGuard() noexcept { gActiveDialogCtx = nullptr; }
         } guard(&ctx);
 
-        DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_ASIO_SETTINGS), owner, &settingsDialogProc, 0);
+        const INT_PTR rc = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_ASIO_SETTINGS), owner,
+                                           &settingsDialogProc, 0);
+        applySettingsDialogDismiss(ctx.ownerlessRecovery, rc != IDOK, rc == -1, controller);
     }
 
     void refreshActiveSettingsDialog()
