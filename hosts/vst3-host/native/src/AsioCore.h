@@ -4,14 +4,17 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +24,14 @@
 
 namespace soundor::vst3host
 {
+    struct AudioSettings
+    {
+        std::string driver;
+        int input = 2;
+        int firstOutput = 1;
+        int frames = 128;
+    };
+
     struct Play
     {
         std::string bundle;
@@ -33,10 +44,34 @@ namespace soundor::vst3host
     {
     };
 
-    using Request = std::variant<List, Play>;
+    struct Restore
+    {
+        std::string bundle;
+        std::optional<std::string> driver;
+        std::optional<int> input;
+        std::optional<int> frames;
+    };
+
+    using Request = std::variant<List, Play, Restore>;
+
+    struct Missing
+    {
+    };
+
+    struct Invalid
+    {
+        std::string error;
+    };
+
+    using Saved = std::variant<Missing, Invalid, AudioSettings>;
 
     Request parseAsio(std::span<const std::string_view> args);
     int runAsio(const Request& request);
+
+    Saved readSettings(const std::filesystem::path& path);
+    void saveSettings(const std::filesystem::path& path, const AudioSettings& settings);
+    AudioSettings resolve(const Restore& request, const Saved& saved);
+    std::filesystem::path defaultAsioSettingsPath();
 
     struct AsioDeviceDescriptor
     {
@@ -55,6 +90,8 @@ namespace soundor::vst3host
         int outputChannelCount = 2;
         size_t inputChannelIndex = 0;
     };
+
+    std::array<int, 2> outputSelectors(const AsioDeviceDescriptor& device, int firstOutput);
 
     SelectedAsioDevice selectAsioDevice(std::span<const AsioDeviceDescriptor> devices, std::string_view driverName,
                                         int oneBasedInput);

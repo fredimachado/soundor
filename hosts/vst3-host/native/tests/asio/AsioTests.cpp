@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -16,6 +17,16 @@
 #include <thread>
 #include <variant>
 #include <vector>
+
+#if defined(_WIN32)
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+#endif
 
 using namespace soundor::vst3host;
 
@@ -251,6 +262,339 @@ namespace
 
         // Reject empty driver name
         CHECK(throws<std::invalid_argument>([&] { (void)selectAsioDevice(devices, "", 1); }));
+    }
+
+    void testRestore()
+    {
+        // Minimal --asio-settings <bundle>
+        {
+            const std::array<std::string_view, 2> args { "--asio-settings", "D:/Centish.vst3" };
+            const Request req = parseAsio(args);
+            CHECK(std::holds_alternative<Restore>(req));
+            if (const auto* restore = std::get_if<Restore>(&req))
+            {
+                CHECK(restore->bundle == "D:/Centish.vst3");
+                CHECK(! restore->driver.has_value());
+                CHECK(! restore->input.has_value());
+                CHECK(! restore->frames.has_value());
+            }
+        }
+
+        // Full overrides in arbitrary order
+        {
+            const std::array<std::string_view, 8> args { "--asio-settings", "D:/Centish.vst3", "--frames", "128",
+                                                         "--driver",        "AXE IO ASIO",     "--input",  "1" };
+            const auto restore = std::get<Restore>(parseAsio(args));
+            CHECK(restore.bundle == "D:/Centish.vst3");
+            CHECK(restore.driver == std::optional<std::string>("AXE IO ASIO"));
+            CHECK(restore.input == std::optional<int>(1));
+            CHECK(restore.frames == std::optional<int>(128));
+        }
+
+        // Reject missing/empty bundle, unknown, mis-cased, repeated, incomplete, or bad override values
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 1> args { "--asio-settings" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 2> args { "--asio-settings", "" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--output", "1" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--Driver", "AXE" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--FRAMES", "64" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 6> args { "--asio-settings", "a.vst3", "--frames", "64",
+                                                             "--frames",        "128" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 6> args { "--asio-settings", "a.vst3", "--driver", "A",
+                                                             "--driver",        "B" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 6> args {
+                    "--asio-settings", "a.vst3", "--input", "1", "--input", "2"
+                };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 3> args { "--asio-settings", "a.vst3", "--driver" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--driver", "" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--input", "2x" };
+                (void)parseAsio(args);
+            }));
+        CHECK(throws<std::invalid_argument>(
+            []
+            {
+                const std::array<std::string_view, 4> args { "--asio-settings", "a.vst3", "--frames", "12" };
+                (void)parseAsio(args);
+            }));
+
+        // Resolve precedence: explicit overrides > saved settings > defaults (AXE IO ASIO, 2, 1, 128)
+        {
+            const Restore bare {
+                .bundle = "a.vst3", .driver = std::nullopt, .input = std::nullopt, .frames = std::nullopt
+            };
+            const AudioSettings fromMissing = resolve(bare, Missing {});
+            CHECK(fromMissing.driver == "AXE IO ASIO");
+            CHECK(fromMissing.input == 2);
+            CHECK(fromMissing.firstOutput == 1);
+            CHECK(fromMissing.frames == 128);
+
+            const AudioSettings saved { .driver = "Focusrite ASIO", .input = 1, .firstOutput = 3, .frames = 64 };
+            const AudioSettings fromSaved = resolve(bare, Saved { saved });
+            CHECK(fromSaved.driver == "Focusrite ASIO");
+            CHECK(fromSaved.input == 1);
+            CHECK(fromSaved.firstOutput == 3);
+            CHECK(fromSaved.frames == 64);
+
+            // --frames 128 must override saved 64 while keeping saved driver/input/firstOutput
+            const Restore framesOverride {
+                .bundle = "a.vst3", .driver = std::nullopt, .input = std::nullopt, .frames = 128
+            };
+            const AudioSettings overridden = resolve(framesOverride, Saved { saved });
+            CHECK(overridden.driver == "Focusrite ASIO");
+            CHECK(overridden.input == 1);
+            CHECK(overridden.firstOutput == 3);
+            CHECK(overridden.frames == 128);
+
+            // Independent driver/input overrides over saved
+            const Restore driverInput {
+                .bundle = "a.vst3", .driver = "AXE IO ASIO", .input = 2, .frames = std::nullopt
+            };
+            const AudioSettings partial = resolve(driverInput, Saved { saved });
+            CHECK(partial.driver == "AXE IO ASIO");
+            CHECK(partial.input == 2);
+            CHECK(partial.firstOutput == 3);
+            CHECK(partial.frames == 64);
+
+            // Invalid saved falls back to defaults plus explicit overrides
+            const AudioSettings fromInvalid = resolve(framesOverride, Invalid { .error = "corrupt" });
+            CHECK(fromInvalid.driver == "AXE IO ASIO");
+            CHECK(fromInvalid.input == 2);
+            CHECK(fromInvalid.firstOutput == 1);
+            CHECK(fromInvalid.frames == 128);
+        }
+    }
+
+    void testOutputSelectors()
+    {
+        const AsioDeviceDescriptor sixOut {
+            .index = 0, .name = "AXE IO ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 6
+        };
+        CHECK((outputSelectors(sixOut, 1) == std::array<int, 2> { 0, 1 }));
+        CHECK((outputSelectors(sixOut, 3) == std::array<int, 2> { 2, 3 }));
+        CHECK((outputSelectors(sixOut, 5) == std::array<int, 2> { 4, 5 }));
+        CHECK(throws<std::runtime_error>([&] { (void)outputSelectors(sixOut, 7); }));
+
+        const AsioDeviceDescriptor oddOut {
+            .index = 1, .name = "Odd ASIO", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 5
+        };
+        CHECK((outputSelectors(oddOut, 1) == std::array<int, 2> { 0, 1 }));
+        CHECK((outputSelectors(oddOut, 3) == std::array<int, 2> { 2, 3 }));
+        CHECK(throws<std::runtime_error>([&] { (void)outputSelectors(oddOut, 5); }));
+
+        // Invalid starts: non-positive, even, signed overflow, non-ASIO, too few outputs
+        for (const int badStart : { 0, -1, -3, 2, 4, std::numeric_limits<int>::max() })
+            CHECK(throws<std::invalid_argument>([&] { (void)outputSelectors(sixOut, badStart); }));
+
+        const AsioDeviceDescriptor nonAsio {
+            .index = 2, .name = "WASAPI", .isAsio = false, .maxInputChannels = 2, .maxOutputChannels = 6
+        };
+        CHECK(throws<std::runtime_error>([&] { (void)outputSelectors(nonAsio, 1); }));
+
+        const AsioDeviceDescriptor monoOut {
+            .index = 3, .name = "MonoOut", .isAsio = true, .maxInputChannels = 2, .maxOutputChannels = 1
+        };
+        CHECK(throws<std::runtime_error>([&] { (void)outputSelectors(monoOut, 1); }));
+    }
+
+    void testSettingsFile()
+    {
+        const auto root = std::filesystem::temp_directory_path() / "soundor-vst3-host-asio-settings-test";
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        std::filesystem::create_directories(root, ec);
+        struct TempCleanup
+        {
+            std::filesystem::path dir;
+            ~TempCleanup() noexcept
+            {
+                try
+                {
+                    std::error_code ignore;
+                    std::filesystem::remove_all(dir, ignore);
+                }
+                catch (...)
+                {
+                    std::fprintf(stderr, "soundor_vst3_host_asio_test: temp dir cleanup failed\n");
+                }
+            }
+        } cleanup { .dir = root };
+
+        const auto file = root / "Centish" / "asio-v1.json";
+
+        // Missing file returns Missing
+        CHECK(std::holds_alternative<Missing>(readSettings(file)));
+
+        // Roundtrip save & load (including UTF-8 driver name)
+        const AudioSettings first { .driver = "AXE IO ASIO", .input = 2, .firstOutput = 3, .frames = 64 };
+        saveSettings(file, first);
+        {
+            const Saved loaded = readSettings(file);
+            CHECK(std::holds_alternative<AudioSettings>(loaded));
+            if (const auto* s = std::get_if<AudioSettings>(&loaded))
+            {
+                CHECK(s->driver == "AXE IO ASIO");
+                CHECK(s->input == 2);
+                CHECK(s->firstOutput == 3);
+                CHECK(s->frames == 64);
+            }
+        }
+
+        // Repeated save updates values and does not remove an unrelated abandoned sibling
+        const auto abandoned = file.parent_path() / "asio-v1.json.tmp.abandoned";
+        {
+            std::ofstream out(abandoned, std::ios::binary);
+            out << "keep-me";
+        }
+        const AudioSettings second { .driver = "Steinberg \xC3\xA9 ASIO", .input = 1, .firstOutput = 5, .frames = 128 };
+        saveSettings(file, second);
+        CHECK(std::filesystem::exists(abandoned));
+        {
+            const auto loaded = std::get<AudioSettings>(readSettings(file));
+            CHECK(loaded.driver == "Steinberg \xC3\xA9 ASIO");
+            CHECK(loaded.input == 1);
+            CHECK(loaded.firstOutput == 5);
+            CHECK(loaded.frames == 128);
+        }
+
+        // Refusals: malformed, null, extra, wrong-case, unsupported version, fractional, out-of-range, invalid UTF-8,
+        // embedded NUL, oversized (> 16 KiB), directory
+        auto writeRaw = [&](const std::filesystem::path& target, std::string_view bytes)
+        {
+            std::ofstream out(target, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        };
+        const auto badFile = root / "bad.json";
+        const std::vector<std::string> invalidPayloads {
+            "{not json",
+            "null",
+            "[]",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"extra":true})",
+            R"({"Version":1,"driver":"A","input":2,"firstOutput":1,"frames":128})",
+            R"({"version":2,"driver":"A","input":2,"firstOutput":1,"frames":128})",
+            R"({"version":1.5,"driver":"A","input":2,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"","input":2,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":null,"input":2,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A\u0000B","input":2,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A","input":2.5,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A","input":0,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A","input":1025,"firstOutput":1,"frames":128})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":2,"frames":128})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1.5,"frames":128})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128.5})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":15})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":16385})",
+            std::string(R"({"version":1,"driver":"bad)") + "\xFF\xFE" + R"(","input":2,"firstOutput":1,"frames":128})",
+            std::string(R"({"version":1,"driver":")") + std::string(17000, 'a')
+                + R"(","input":2,"firstOutput":1,"frames":128})",
+        };
+        for (const auto& payload : invalidPayloads)
+        {
+            writeRaw(badFile, payload);
+            const Saved res = readSettings(badFile);
+            CHECK(std::holds_alternative<Invalid>(res));
+        }
+
+        // Directory at settings path is rejected as Invalid
+        const auto dirAsFile = root / "dir-as-settings";
+        std::filesystem::create_directories(dirAsFile, ec);
+        CHECK(std::holds_alternative<Invalid>(readSettings(dirAsFile)));
+
+        // Invalid AudioSettings rejected before touching disk
+        CHECK(throws<std::invalid_argument>(
+            [&] { saveSettings(file, AudioSettings { .driver = "", .input = 2, .firstOutput = 1, .frames = 128 }); }));
+        CHECK(throws<std::invalid_argument>(
+            [&]
+            { saveSettings(file, AudioSettings { .driver = "AXE", .input = 2, .firstOutput = 2, .frames = 128 }); }));
+
+#if defined(_WIN32)
+        // Denied replacement on Windows: lock existing file exclusively (shareMode = 0),
+        // verify saveSettings fails, removes only its own temp file, and preserves previous data.
+        {
+            const auto lockedPath = root / "locked" / "asio-v1.json";
+            const AudioSettings original { .driver = "Keep Me ASIO", .input = 2, .firstOutput = 1, .frames = 64 };
+            saveSettings(lockedPath, original);
+            const auto siblingKeep = lockedPath.parent_path() / "asio-v1.json.tmp.other";
+            writeRaw(siblingKeep, "untouched");
+
+            HANDLE lockHandle = CreateFileW(lockedPath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(lockHandle != INVALID_HANDLE_VALUE);
+            if (lockHandle != INVALID_HANDLE_VALUE)
+            {
+                const AudioSettings replacement {
+                    .driver = "Replaced ASIO", .input = 1, .firstOutput = 3, .frames = 256
+                };
+                CHECK(throws<std::runtime_error>([&] { saveSettings(lockedPath, replacement); }));
+                CloseHandle(lockHandle);
+            }
+
+            // Previous file must be intact, abandoned sibling preserved, and no new temp file left behind.
+            const auto after = std::get<AudioSettings>(readSettings(lockedPath));
+            CHECK(after.driver == "Keep Me ASIO");
+            CHECK(after.frames == 64);
+            CHECK(std::filesystem::exists(siblingKeep));
+            size_t fileCount = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(lockedPath.parent_path()))
+            {
+                (void)entry;
+                ++fileCount;
+            }
+            CHECK(fileCount == 2); // lockedPath + siblingKeep only
+        }
+#endif
     }
 
     void testRender()
@@ -506,10 +850,10 @@ namespace
 
         // 7. extractPlanarStereo rejects undersized byte buffers.
         {
-            std::vector<uint8_t> small(10, 0);
+            std::vector<uint8_t> undersized(10, 0);
             std::array<float, 4> l {};
             std::array<float, 4> r {};
-            CHECK(! extractPlanarStereo(small, 4, l, r));
+            CHECK(! extractPlanarStereo(undersized, 4, l, r));
         }
     }
 
@@ -1352,6 +1696,9 @@ int main()
     {
         testParseAsio();
         testSelectDevice();
+        testRestore();
+        testOutputSelectors();
+        testSettingsFile();
         testRender();
         testLifetimeActiveCallbackThroughStop();
         testLifetimeStartupFailures();
