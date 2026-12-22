@@ -61,8 +61,9 @@ On macOS, click a field to expand its choices inside the panel. Click a
 value to select it and close the list. Scroll within long lists to see
 more devices or channels.
 
-On Linux, choose a duplex ALSA device. The native player prefers 48 kHz
-then 44.1 kHz and negotiates one common rate and period size. Start with
+On Linux, choose a duplex ALSA device. Set **Sample rate** to a rate supported
+by both input and output or leave it on **Auto** (48 kHz preferred, then
+44.1 kHz). Switching devices resets the selector to **Auto**. Start with
 128 frames and three **ALSA periods**. Click **Apply** and check the actual
 period and buffer sizes in the panel. These are frame counts, not measured
 round-trip latency. Try four periods if you hear dropouts. The player saves

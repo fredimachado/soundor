@@ -164,6 +164,17 @@ namespace soundor::vst3host
         };
     } // namespace
 
+    int AlsaDevice::resolveRate(int requested) const
+    {
+        if (rates.empty())
+            throw std::runtime_error("No supported duplex sample rate.");
+        if (requested == 0)
+            return rates.front();
+        if (std::find(rates.begin(), rates.end(), requested) == rates.end())
+            throw std::runtime_error("Selected sample rate is unavailable. Choose Auto or another rate.");
+        return requested;
+    }
+
     std::vector<AlsaDevice> alsaDevices()
     {
         std::vector<AlsaDevice> devices;
@@ -175,7 +186,7 @@ namespace soundor::vst3host
                                 id,
                                 0,
                                 0,
-                                0,
+                                {},
                                 title.empty() || title == id ? id : title + " (" + id + ")",
                                 {} };
             try
@@ -194,11 +205,8 @@ namespace soundor::vst3host
                 for (unsigned rate : { 48000U, 44100U, 96000U, 88200U, 192000U, 176400U, 32000U })
                     if (snd_pcm_hw_params_test_rate(input.get(), in, rate, 0) == 0
                         && snd_pcm_hw_params_test_rate(output.get(), out, rate, 0) == 0)
-                    {
-                        device.rate = static_cast<int>(rate);
-                        break;
-                    }
-                if (! device.rate)
+                        device.rates.push_back(static_cast<int>(rate));
+                if (device.rates.empty())
                     throw std::runtime_error("No supported duplex sample rate.");
             }
             catch (const std::runtime_error& error)
@@ -462,8 +470,11 @@ namespace soundor::vst3host
         }
     };
 
-    AlsaStream::AlsaStream(const AlsaDevice& device, int minInputs, int minOutputs, int requested, int periods)
-        : rate(device.rate), frames(requested), state_(std::make_unique<State>(*this, device.name))
+    AlsaStream::AlsaStream(const AlsaDevice& device, int minInputs, int minOutputs, int requested, int periods,
+                           int requestedRate)
+        : rate(device.resolveRate(requestedRate)),
+          frames(requested),
+          state_(std::make_unique<State>(*this, device.name))
     {
         state_->input.configure(*this, minInputs, periods, true);
         state_->output.configure(*this, minOutputs, periods, false);

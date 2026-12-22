@@ -679,12 +679,16 @@ namespace
 
         for (int periods : { 2, 3, 4 })
         {
-            const AudioSettings alsa { .driver = "Test PCM", .stereoInput = true, .alsaPeriods = periods };
+            const AudioSettings alsa {
+                .driver = "Test PCM", .stereoInput = true, .alsaPeriods = periods, .alsaRate = 44100
+            };
             saveSettings(pairFile, alsa);
             CHECK(std::get<AudioSettings>(readSettings(pairFile)) == alsa);
         }
         CHECK(throws<std::invalid_argument>(
             [&] { saveSettings(pairFile, AudioSettings { .driver = "A", .alsaPeriods = 5 }); }));
+        CHECK(throws<std::invalid_argument>(
+            [&] { saveSettings(pairFile, AudioSettings { .driver = "A", .alsaRate = -1 }); }));
 
         // Missing file returns Missing
         CHECK(std::holds_alternative<Missing>(readSettings(file)));
@@ -703,6 +707,7 @@ namespace
                 CHECK(s->firstOutput == 3);
                 CHECK(s->frames == 64);
                 CHECK(s->alsaPeriods == 3);
+                CHECK(s->alsaRate == 0);
             }
         }
 
@@ -742,6 +747,8 @@ namespace
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"alsaPeriods":1})",
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"alsaPeriods":5})",
             R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"alsaPeriods":2.5})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"alsaRate":-1})",
+            R"({"version":1,"driver":"A","input":2,"firstOutput":1,"frames":128,"alsaRate":44100.5})",
             R"({"Version":1,"driver":"A","input":2,"firstOutput":1,"frames":128})",
             R"({"version":2,"driver":"A","input":2,"firstOutput":1,"frames":128})",
             R"({"version":1.5,"driver":"A","input":2,"firstOutput":1,"frames":128})",

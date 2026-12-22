@@ -31,6 +31,7 @@ namespace soundor::vst3host
         int frames = 128;
         bool stereoInput = false;
         int alsaPeriods = 3;
+        int alsaRate = 0; // Zero selects the preferred duplex rate.
 
         bool operator==(const AudioSettings&) const = default;
     };

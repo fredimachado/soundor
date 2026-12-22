@@ -75,9 +75,21 @@ try
             require(usb || device.name == "soundor_test", "unexpected PCM");
             require(! usb || device.label == "USB Interface (soundor_usb)", "missing PCM label");
             std::atomic<unsigned> calls { 0 };
-            AlsaStream transport(device, 2, 2, 128, 3);
+            const std::vector<int> expectedRates = usb ? std::vector<int> { 48000, 44100 } : std::vector<int> { 48000 };
+            require(device.rates == expectedRates && device.resolveRate(0) == 48000, "wrong duplex sample rates");
+            bool rejected = false;
+            try
+            {
+                device.resolveRate(96000);
+            }
+            catch (const std::runtime_error&)
+            {
+                rejected = true;
+            }
+            require(rejected, "unsupported rate silently fell back to Auto");
+            AlsaStream transport(device, 2, 2, 128, 3, usb ? 44100 : 0);
             require(transport.inputs == 2 && transport.outputs == (usb ? 6 : 2), "wrong hardware channel count");
-            require(transport.rate == 48000 && transport.frames == 128 && transport.buffer == 384
+            require(transport.rate == (usb ? 44100 : 48000) && transport.frames == 128 && transport.buffer == 384
                         && transport.captureBuffer == 384,
                     "ALSA did not negotiate the requested timing");
             transport.start(
@@ -103,12 +115,13 @@ try
                     "ALSA did not report the slow render block or capture timing");
         }
         {
-            AudioSettings saved { .driver = "soundor_usb", .input = 2, .frames = 128 };
+            AudioSettings saved { .driver = "soundor_usb", .input = 2, .frames = 128, .alsaRate = 44100 };
             saveSettings(file, saved);
             NativeAudio audio(plugin, file);
             audio.initialize();
             // Leave a different saved route so any write by the test is visible.
             saved.frames = 256;
+            saved.alsaRate = 48000;
             saveSettings(file, saved);
             require(setenv("SOUNDOR_TEST_EXPECT_SILENCE", "1", 1) == 0, "Failed to arm the test PCM");
             audio.testDevice();
@@ -129,7 +142,8 @@ try
                                   .input = stereo ? 1 : 2,
                                   .frames = stereo ? 256 : 128,
                                   .stereoInput = stereo,
-                                  .alsaPeriods = periods };
+                                  .alsaPeriods = periods,
+                                  .alsaRate = periods == 3 ? 44100 : 0 };
             saveSettings(file, saved);
             NativeAudio audio(plugin, file);
             audio.initialize();
@@ -140,6 +154,7 @@ try
             }
             audio.stop();
             require(audio.confirmed() && audio.processedBlocks() >= 64, "ALSA stream failed to sustain processing");
+            require(plugin.setup().sampleRate == (periods == 3 ? 44100 : 48000), "wrong plugin sample rate");
             require(std::get<AudioSettings>(readSettings(file)) == saved, "ALSA routing changed");
         }
         return 0;

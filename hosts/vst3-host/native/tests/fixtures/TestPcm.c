@@ -148,10 +148,14 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundor_test)
     ((struct test_pcm*)io)->wide = wide;
     ((struct test_pcm*)io)->expect_silence = getenv("SOUNDOR_TEST_EXPECT_SILENCE") != NULL;
     const unsigned format = wide ? SND_PCM_FORMAT_S32_LE : SND_PCM_FORMAT_S24_3LE;
+    // Only USB supports 44.1 kHz in both directions. 96 kHz is capture-only.
+    const unsigned rates[] = { 44100, 48000, 96000 };
+    const unsigned rate_count = wide && stream == SND_PCM_STREAM_CAPTURE ? 3 : 2;
+    const unsigned first_rate = ! wide && stream == SND_PCM_STREAM_CAPTURE ? 1 : 0;
     const unsigned channels = wide && stream == SND_PCM_STREAM_PLAYBACK ? 6 : 2;
     if (snd_pcm_ioplug_set_param_list(io, SND_PCM_IOPLUG_HW_ACCESS, 1, &access) < 0
         || snd_pcm_ioplug_set_param_list(io, SND_PCM_IOPLUG_HW_FORMAT, 1, &format) < 0
-        || snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_RATE, 48000, 48000) < 0
+        || snd_pcm_ioplug_set_param_list(io, SND_PCM_IOPLUG_HW_RATE, rate_count - first_rate, rates + first_rate) < 0
         || snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_CHANNELS, channels, channels) < 0
         || snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_PERIOD_BYTES, 128, 32768) < 0
         || snd_pcm_ioplug_set_param_minmax(io, SND_PCM_IOPLUG_HW_PERIODS, 2, 8) < 0)

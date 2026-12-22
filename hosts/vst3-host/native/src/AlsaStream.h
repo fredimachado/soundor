@@ -16,9 +16,11 @@ namespace soundor::vst3host
         std::string name;
         int inputs;
         int outputs;
-        int rate;
+        std::vector<int> rates; // First entry is the automatic choice.
         std::string label;
         std::string unavailable;
+
+        int resolveRate(int requested) const;
     };
 
     std::vector<AlsaDevice> alsaDevices();
@@ -27,7 +29,7 @@ namespace soundor::vst3host
     {
     public:
         using Process = std::function<bool(const float* const*, float**, size_t)>;
-        AlsaStream(const AlsaDevice& device, int inputs, int outputs, int frames, int periods);
+        AlsaStream(const AlsaDevice& device, int inputs, int outputs, int frames, int periods, int requestedRate = 0);
         ~AlsaStream();
         AlsaStream(const AlsaStream&) = delete;
         AlsaStream& operator=(const AlsaStream&) = delete;

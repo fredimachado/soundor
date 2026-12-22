@@ -41,7 +41,10 @@ The Linux player uses libasound directly. Choose the card name followed by
 `hw:CARD=…,DEV=…` for direct hardware access. Busy interfaces stay visible.
 Close applications holding the interface and refresh the list. Software PCMs such as `default` may add buffering.
 If an earlier build saved a different device name, select the device again.
-The player prefers 48 kHz, then 44.1 kHz, from rates supported in both directions.
+**Sample rate** lists rates supported by both input and output. **Auto** prefers
+48 kHz, then 44.1 kHz. Choose a rate and click **Apply** to run at that rate.
+The player recalls the choice after successful playback. Switching devices
+resets the selector to **Auto**.
 It supports interleaved float and signed 16-, 24- and 32-bit PCM.
 
 Start at 128 frames and three periods. The panel displays negotiated

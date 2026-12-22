@@ -213,7 +213,8 @@ namespace soundor::vst3host
         outputErrors_ = 0;
 #else
         stream_ = std::make_unique<AlsaStream>(*device, std::max(lastInput, std::min(2, device->inputs)),
-                                               active_.firstOutput + 1, active_.frames, active_.alsaPeriods);
+                                               active_.firstOutput + 1, active_.frames, active_.alsaPeriods,
+                                               active_.alsaRate);
         setup.sampleRate = stream_->rate;
         setup.blockSize = stream_->frames;
         inputCount_ = static_cast<size_t>(stream_->inputs);
@@ -430,6 +431,9 @@ namespace soundor::vst3host
                     draft_.input = 1;
                     draft_.stereoInput = false;
                     draft_.firstOutput = 1;
+#if defined(__linux__)
+                    draft_.alsaRate = 0;
+#endif
                 }
                 ImGui::PopID();
             }
@@ -460,6 +464,20 @@ namespace soundor::vst3host
                         draft_.firstOutput = i;
                 picker_.end();
             }
+#if defined(__linux__)
+            ImGui::TextUnformatted("Sample rate");
+            const auto automatic = "Auto (" + std::to_string(device->rates.front()) + " Hz)";
+            const auto rateLabel = draft_.alsaRate == 0 ? automatic : std::to_string(draft_.alsaRate) + " Hz";
+            if (picker_.begin("##sampleRate", rateLabel.c_str()))
+            {
+                if (picker_.item(automatic.c_str(), draft_.alsaRate == 0))
+                    draft_.alsaRate = 0;
+                for (int rate : device->rates)
+                    if (picker_.item((std::to_string(rate) + " Hz").c_str(), draft_.alsaRate == rate))
+                        draft_.alsaRate = rate;
+                picker_.end();
+            }
+#endif
             ImGui::TextUnformatted("Buffer (frames)");
             if (picker_.begin("##buffer", std::to_string(draft_.frames).c_str()))
             {
