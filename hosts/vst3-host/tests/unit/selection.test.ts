@@ -64,11 +64,6 @@ describe('native inputs', () => {
     writeFileSync(source, original);
     expectSame();
 
-    // Line endings do not matter.
-    writeFileSync(source, original.toString('utf8').replaceAll('\n', '\r\n'));
-    expectSame();
-    writeFileSync(source, original);
-
     // An addition, a deletion, a rename.
     writeFileSync(join(root, 'native', 'src', 'Extra.h'), '#pragma once\n');
     const added = nativeInputs(root).fingerprint;
@@ -82,6 +77,27 @@ describe('native inputs', () => {
     expectSame();
     rmSync(join(root, 'native', 'src', 'Json.h'));
     expect(nativeInputs(root).fingerprint).not.toBe(base);
+  });
+
+  test('ignore line endings in C++ sources and Windows resources', () => {
+    const root = packageCopy();
+    const base = nativeInputs(root).fingerprint;
+    for (const name of [
+      'Plugin.cpp',
+      'AsioSettings.rc',
+      'StandaloneIcon.rc',
+      'StandaloneWindows.manifest',
+    ]) {
+      const path = join(root, 'native', 'src', name);
+      const lf = readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
+      writeFileSync(path, lf);
+      expect(nativeInputs(root).fingerprint).toBe(base);
+      writeFileSync(path, lf.replaceAll('\n', '\r\n'));
+      expect(nativeInputs(root).fingerprint).toBe(base);
+      writeFileSync(path, lf + '// edit\n');
+      expect(nativeInputs(root).fingerprint).not.toBe(base);
+      writeFileSync(path, lf);
+    }
   });
 
   test('change with the dependency pin, the protocol and the version', () => {

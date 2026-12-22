@@ -2,6 +2,7 @@
 // callback rendering, and lifecycle teardown.
 #include "AsioCore.h"
 #include "AsioPublication.h"
+#include "AudioRender.h"
 #if defined(SOUNDOR_VST3_HOST_HAS_ASIO)
     #include "AsioSettingsDialog.h"
 #endif
@@ -932,7 +933,7 @@ namespace
 
             // First block must ramp monotonically from near 0 (not jump immediately to 0.55).
             CHECK(out0[0] > 0.0F);
-            CHECK(out0[0] < 0.4F * asioMonitorTargetGain);
+            CHECK(out0[0] < 0.4F * monitorTargetGain);
             CHECK(out0[shortFrames - 1] > out0[0]);
             // L and R must remain separate and opposite-signed.
             CHECK(out1[0] < 0.0F);
@@ -960,14 +961,14 @@ namespace
                                  return ProcessStatus::ok;
                              }));
             }
-            CHECK(approx(state.gain, asioMonitorTargetGain));
-            CHECK(approx(fullOut0[capacity - 1], 0.5F * asioMonitorTargetGain));
-            CHECK(approx(fullOut1[capacity - 1], 0.25F * asioMonitorTargetGain));
+            CHECK(approx(state.gain, monitorTargetGain));
+            CHECK(approx(fullOut0[capacity - 1], 0.5F * monitorTargetGain));
+            CHECK(approx(fullOut1[capacity - 1], 0.25F * monitorTargetGain));
         }
 
         // 2. Clamping finite values to [-1, 1] and sanitizing NaN / +/-inf to 0.
         {
-            Render state { .capacity = 8, .gain = asioMonitorTargetGain };
+            Render state { .capacity = 8, .gain = monitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 5.0F, 5.0F, 5.0F, 5.0F };
             std::array<float, 4> out1 { 5.0F, 5.0F, 5.0F, 5.0F };
@@ -992,14 +993,14 @@ namespace
             CHECK(out0[1] == 0.0F);
             CHECK(out1[1] == 0.0F);
             CHECK(out0[2] == 0.0F);
-            CHECK(approx(out1[2], 0.5F * asioMonitorTargetGain));
-            CHECK(approx(out0[3], -0.5F * asioMonitorTargetGain));
+            CHECK(approx(out1[2], 0.5F * monitorTargetGain));
+            CHECK(approx(out0[3], -0.5F * monitorTargetGain));
             CHECK(out1[3] == 0.0F);
         }
 
         // 3. Oversized block: clears valid outputs, never calls process, returns false.
         {
-            Render state { .capacity = 64, .gain = asioMonitorTargetGain };
+            Render state { .capacity = 64, .gain = monitorTargetGain };
             std::vector<float> in0(65, 0.5F);
             std::vector<float> out0(65, 3.0F);
             std::vector<float> out1(65, -3.0F);
@@ -1025,7 +1026,7 @@ namespace
 
         // 4. Invalid pointers & out-of-bounds input index: clears all valid outputs, returns false.
         {
-            Render state { .capacity = 16, .gain = asioMonitorTargetGain };
+            Render state { .capacity = 16, .gain = monitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 2.0F, 2.0F, 2.0F, 2.0F };
             std::array<float, 4> out1 { 2.0F, 2.0F, 2.0F, 2.0F };
@@ -1069,7 +1070,7 @@ namespace
 
         // 5. Contention (busy): clears stale outputs, resets gain to 0, returns true (non-fatal).
         {
-            Render state { .capacity = 16, .gain = asioMonitorTargetGain };
+            Render state { .capacity = 16, .gain = monitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 9.0F, 9.0F, 9.0F, 9.0F };
             std::array<float, 4> out1 { 9.0F, 9.0F, 9.0F, 9.0F };
@@ -1094,7 +1095,7 @@ namespace
 
         // 6. Processing failure & exceptions: silenced, gain reset, returns false, no exception escapes.
         {
-            Render state { .capacity = 16, .gain = asioMonitorTargetGain };
+            Render state { .capacity = 16, .gain = monitorTargetGain };
             std::array<float, 4> in0 { 1.0F, 1.0F, 1.0F, 1.0F };
             std::array<float, 4> out0 { 9.0F, 9.0F, 9.0F, 9.0F };
             std::array<float, 4> out1 { 9.0F, 9.0F, 9.0F, 9.0F };
@@ -1111,7 +1112,7 @@ namespace
             CHECK(state.gain == 0.0F);
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
 
-            state.gain = asioMonitorTargetGain;
+            state.gain = monitorTargetGain;
             CHECK(! render(state, ins, 0, outs, 4,
                            [](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
                            {
@@ -1122,7 +1123,7 @@ namespace
             CHECK(state.gain == 0.0F);
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
 
-            state.gain = asioMonitorTargetGain;
+            state.gain = monitorTargetGain;
             CHECK(! render(
                 state, ins, 0, outs, 4,
                 [](InputChannels, std::span<float> l, std::span<float> r) -> ProcessStatus
@@ -1136,8 +1137,8 @@ namespace
         }
 
         {
-            AsioMonitor monitor;
-            Render state { .capacity = 2, .gain = asioMonitorTargetGain, .monitor = &monitor, .stereoInput = true };
+            AudioMonitor monitor;
+            Render state { .capacity = 2, .gain = monitorTargetGain, .monitor = &monitor, .stereoInput = true };
             const std::array left { 0.25F, 0.5F };
             const std::array right { -0.75F, -0.125F };
             std::array<const float*, 4> inputs { nullptr, nullptr, left.data(), right.data() };
@@ -1155,8 +1156,8 @@ namespace
             };
             CHECK(renderGuarded(state, inputs, 2, outputs, 2, 1, [] { return 1UL; }, route, processed));
             CHECK(processed && calls == 1);
-            CHECK(approx(outL[0], left[0] * asioMonitorTargetGain));
-            CHECK(approx(outR[0], right[0] * asioMonitorTargetGain));
+            CHECK(approx(outL[0], left[0] * monitorTargetGain));
+            CHECK(approx(outR[0], right[0] * monitorTargetGain));
             CHECK(approx(monitor.inputPeak.load(), 0.75F));
             CHECK(! render(state, inputs, 3, outputs, 2, route));
             inputs[3] = nullptr;
@@ -1174,7 +1175,7 @@ namespace
             std::array<float*, 2> outs { out0.data(), out1.data() };
 
             // 8a. Already invalidated before processing: clears outputs, skips process, processedOk == false.
-            Render state { .capacity = 4, .gain = asioMonitorTargetGain };
+            Render state { .capacity = 4, .gain = monitorTargetGain };
             std::atomic<unsigned long> gen { 2 };
             int processCalls = 0;
             bool processedOk = true;
@@ -1194,7 +1195,7 @@ namespace
             CHECK(out0[0] == 0.0F && out1[0] == 0.0F);
 
             // 8b. Invalidated mid-render (during process): wipes rendered audio to silence, processedOk == false.
-            state.gain = asioMonitorTargetGain;
+            state.gain = monitorTargetGain;
             gen.store(5, std::memory_order_release);
             CHECK(renderGuarded(
                 state, ins, 0, outs, 4, 5UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
@@ -1212,7 +1213,7 @@ namespace
             CHECK(out1[0] == 0.0F && out1[3] == 0.0F);
 
             // 8c. Matching generation publishes audio and sets processedOk == true.
-            state.gain = asioMonitorTargetGain;
+            state.gain = monitorTargetGain;
             gen.store(6, std::memory_order_release);
             CHECK(renderGuarded(
                 state, ins, 0, outs, 4, 6UL, [&]() noexcept { return gen.load(std::memory_order_acquire); },
@@ -1660,8 +1661,8 @@ namespace
 
     void testMonitor()
     {
-        AsioMonitor monitor;
-        Render state { .capacity = 512, .gain = asioMonitorTargetGain, .monitor = &monitor };
+        AudioMonitor monitor;
+        Render state { .capacity = 512, .gain = monitorTargetGain, .monitor = &monitor };
         std::array<float, 512> in {}, left {}, right {};
         std::array<const float*, 1> inputs { in.data() };
         std::array<float*, 2> outputs { left.data(), right.data() };
@@ -1719,7 +1720,7 @@ namespace
     {
         FakeAsioEnv env;
         AsioSessionController controller(env.makeHooks());
-        AsioMonitor monitor;
+        AudioMonitor monitor;
         auto loop = EventLoop::create(false);
         std::string error;
         auto bare = createAsioEditor(*loop, "Effect 1.2.3", 480, 240, {}, error, nullptr, controller);

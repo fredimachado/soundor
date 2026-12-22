@@ -2,6 +2,7 @@
 #pragma once
 
 #include "AsioCore.h"
+#include "AudioRender.h"
 #include "EditorWindow.h"
 
 namespace soundor::vst3host
@@ -11,6 +12,6 @@ namespace soundor::vst3host
 
     std::unique_ptr<EditorWindow> createAsioEditor(EventLoop& loop, const std::string& title, int width, int height,
                                                    EditorWindow::Callbacks callbacks, std::string& error,
-                                                   AsioMonitor* monitor, const AsioSessionController& controller,
+                                                   AudioMonitor* monitor, const AsioSessionController& controller,
                                                    std::filesystem::path zoomPath = {});
 } // namespace soundor::vst3host

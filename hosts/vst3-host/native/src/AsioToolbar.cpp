@@ -65,7 +65,8 @@ namespace soundor::vst3host
         class ToolbarEditor final : public EditorWindow
         {
         public:
-            ToolbarEditor(AsioMonitor& monitor, const AsioSessionController& controller, std::filesystem::path zoomPath)
+            ToolbarEditor(AudioMonitor& monitor, const AsioSessionController& controller,
+                          std::filesystem::path zoomPath)
                 : monitor_(monitor), controller_(controller), zoomPath_(std::move(zoomPath))
             {
             }
@@ -521,7 +522,7 @@ namespace soundor::vst3host
                          .latency = report ? totalLatencyMs(*report) : std::nullopt };
             }
 
-            AsioMonitor& monitor_;
+            AudioMonitor& monitor_;
             const AsioSessionController& controller_;
             Readout readout_ = readout();
             Meter input_;
@@ -565,7 +566,7 @@ namespace soundor::vst3host
 
     std::unique_ptr<EditorWindow> createAsioEditor(EventLoop& loop, const std::string& title, int width, int height,
                                                    EditorWindow::Callbacks callbacks, std::string& error,
-                                                   AsioMonitor* monitor, const AsioSessionController& controller,
+                                                   AudioMonitor* monitor, const AsioSessionController& controller,
                                                    std::filesystem::path zoomPath)
     {
         if (! monitor)

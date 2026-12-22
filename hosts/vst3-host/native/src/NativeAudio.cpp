@@ -106,8 +106,8 @@ namespace soundor::vst3host
                 continue;
             devices_.push_back({ .index = i,
                                  .name = device->name,
-                                 .inputs = std::min(device->maxInputChannels, 1024),
-                                 .outputs = std::min(device->maxOutputChannels, 1024),
+                                 .inputs = std::min(device->maxInputChannels, maxAudioChannel),
+                                 .outputs = std::min(device->maxOutputChannels, maxAudioChannel),
                                  .rate = device->defaultSampleRate,
                                  .label = device->name,
                                  .unavailable = {} });

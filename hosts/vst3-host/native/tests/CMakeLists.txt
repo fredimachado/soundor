@@ -15,6 +15,7 @@ add_test(NAME soundor_vst3_host_selftest COMMAND soundor_vst3_host_selftest)
 add_executable(soundor_vst3_host_asio_test
   asio/AsioTests.cpp
   ../src/AsioCore.cpp
+  ../src/AudioSettings.cpp
   ../src/SessionStorage.cpp
   ../src/Json.cpp)
 target_include_directories(soundor_vst3_host_asio_test PRIVATE ../src)
@@ -158,7 +159,7 @@ if((WIN32 AND SOUNDOR_VST3_HOST_ASIO) OR SOUNDOR_NATIVE_PLAYER)
     target_link_libraries(soundor_vst3_host_live_test PRIVATE "-framework Cocoa")
   else()
     target_sources(soundor_vst3_host_live_test PRIVATE ../src/EventLoopLinux.cpp ../src/NativeAudio.cpp ../src/AlsaStream.cpp
-      ../src/AsioCore.cpp ../src/SessionStorage.cpp)
+      ../src/AudioSettings.cpp ../src/SessionStorage.cpp)
     target_compile_definitions(soundor_vst3_host_live_test PRIVATE SOUNDOR_STANDALONE_FRAMES=128 SOUNDOR_STANDALONE_TOOLBAR=1)
     target_link_libraries(soundor_vst3_host_live_test PRIVATE ALSA::ALSA Threads::Threads soundor_imgui SDL3::SDL3-static)
     # Only this CTest process loads the virtual PCM. No installation or system ALSA changes.

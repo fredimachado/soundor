@@ -3,6 +3,7 @@
 #include "AsioCore.h"
 #include "AsioSettingsDialog.h"
 #include "AsioToolbar.h"
+#include "AudioRender.h"
 #include "EditorWindow.h"
 #include "EventLoop.h"
 #include "LiveProcess.h"
@@ -303,7 +304,7 @@ namespace soundor::vst3host
             std::filesystem::path settingsPath;
             std::unique_ptr<EventLoop> loop;
             std::unique_ptr<AsioSessionController> controller;
-            std::optional<AsioMonitor> monitor;
+            std::optional<AudioMonitor> monitor;
             std::unique_ptr<Plugin> plugin;
             std::optional<PluginSession> session;
             std::unique_ptr<AsioCallbackState> state;

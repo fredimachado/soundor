@@ -17,7 +17,7 @@ const INPUTS = [
   'native/src',
   'native/tools',
 ];
-const TEXT = /\.(?:cmake|cpp|c|h|hpp|mm|m|in|json|txt)$/;
+const TEXT = /\.(?:cmake|cpp|c|h|hpp|mm|m|rc|manifest|in|json|txt)$/;
 const IGNORED = /(?:^\.|~$|\.(?:swp|tmp|orig|rej)$)/;
 
 export interface NativeInputs {

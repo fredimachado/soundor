@@ -174,7 +174,7 @@ if(WIN32)
   target_link_libraries(soundor-vst3-host PRIVATE user32 gdi32)
   if(SOUNDOR_VST3_HOST_ASIO)
     set(asio_sources native/src/AsioCore.cpp native/src/AsioRuntime.cpp native/src/LiveProcess.cpp
-                     native/src/SessionStorage.cpp native/src/AsioToolbar.cpp
+                     native/src/AudioSettings.cpp native/src/SessionStorage.cpp native/src/AsioToolbar.cpp
                      native/src/AsioSettingsDialog.cpp native/src/AsioSettings.rc)
     target_sources(soundor-vst3-host PRIVATE ${asio_sources})
     target_compile_definitions(soundor-vst3-host PRIVATE SOUNDOR_VST3_HOST_HAS_ASIO=1)
@@ -259,7 +259,7 @@ soundor_vst3_host_output(soundor-vst3-host RUNTIME "${CMAKE_BINARY_DIR}/bin")
 if(SOUNDOR_NATIVE_PLAYER)
   add_executable(soundor-standalone
     native/src/NativePlayer.cpp native/src/NativeAudio.cpp native/src/LiveProcess.cpp
-    native/src/AsioCore.cpp native/src/SessionStorage.cpp
+    native/src/AudioSettings.cpp native/src/SessionStorage.cpp
     native/src/Plugin.cpp native/src/Bundle.cpp native/src/HostContext.cpp native/src/Ipc.cpp native/src/Json.cpp
     ${soundor_interface_sources})
   target_include_directories(soundor-standalone PRIVATE native/src "${CMAKE_BINARY_DIR}/generated")

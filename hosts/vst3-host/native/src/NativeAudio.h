@@ -1,8 +1,9 @@
 // Shared low-latency duplex player for CoreAudio and ALSA.
 #pragma once
 
-#include "AsioCore.h"
 #include "AudioPicker.h"
+#include "AudioRender.h"
+#include "AudioSettings.h"
 #include "HostInterface.h"
 #include "LiveProcess.h"
 
@@ -12,7 +13,12 @@
     #include "AlsaStream.h"
 #endif
 
+#include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace soundor::vst3host
 {
@@ -97,7 +103,7 @@ namespace soundor::vst3host
 
         // All callback storage lives until the stream has stopped.
         std::unique_ptr<LiveProcess> process_;
-        AsioMonitor monitor_;
+        AudioMonitor monitor_;
         Render render_;
         size_t inputCount_ = 0;
         size_t outputCount_ = 0;
