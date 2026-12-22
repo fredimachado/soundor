@@ -75,8 +75,9 @@ try
             require(usb || device.name == "soundor_test", "unexpected PCM");
             require(! usb || device.label == "USB Interface (soundor_usb)", "missing PCM label");
             std::atomic<unsigned> calls { 0 };
-            const std::vector<int> expectedRates = usb ? std::vector<int> { 48000, 44100 } : std::vector<int> { 48000 };
-            require(device.rates == expectedRates && device.resolveRate(0) == 48000, "wrong duplex sample rates");
+            const std::vector<int> expectedRates = usb ? std::vector<int> { 44100, 48000 } : std::vector<int> { 48000 };
+            require(device.rates == expectedRates && device.resolveRate(0) == expectedRates.front(),
+                    "wrong duplex sample rates");
             bool rejected = false;
             try
             {
@@ -87,7 +88,7 @@ try
                 rejected = true;
             }
             require(rejected, "unsupported rate silently fell back to Auto");
-            AlsaStream transport(device, 2, 2, 128, 3, usb ? 44100 : 0);
+            AlsaStream transport(device, 2, 2, 128, 3);
             require(transport.inputs == 2 && transport.outputs == (usb ? 6 : 2), "wrong hardware channel count");
             require(transport.rate == (usb ? 44100 : 48000) && transport.frames == 128 && transport.buffer == 384
                         && transport.captureBuffer == 384,
@@ -135,15 +136,16 @@ try
             require(! audio.confirmed() && audio.processedBlocks() >= 64, "Silent test failed or confirmed a session");
             require(std::get<AudioSettings>(readSettings(file)) == saved, "Silent test changed the saved route");
         }
+        // Recall an explicit 48 kHz override, Auto on dual-rate USB, then Auto on a 48 kHz-only PCM.
         for (int periods : { 2, 3, 4 })
         {
             const bool stereo = periods == 4;
-            AudioSettings saved { .driver = periods == 3 ? "soundor_usb" : "soundor_test",
+            AudioSettings saved { .driver = stereo ? "soundor_test" : "soundor_usb",
                                   .input = stereo ? 1 : 2,
                                   .frames = stereo ? 256 : 128,
                                   .stereoInput = stereo,
                                   .alsaPeriods = periods,
-                                  .alsaRate = periods == 3 ? 44100 : 0 };
+                                  .alsaRate = periods == 2 ? 48000 : 0 };
             saveSettings(file, saved);
             NativeAudio audio(plugin, file);
             audio.initialize();

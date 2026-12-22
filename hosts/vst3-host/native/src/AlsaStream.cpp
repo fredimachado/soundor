@@ -202,7 +202,7 @@ namespace soundor::vst3host
                 device.outputs = maxChannels(out);
                 if (device.inputs < 1 || device.outputs < 2)
                     return;
-                for (unsigned rate : { 48000U, 44100U, 96000U, 88200U, 192000U, 176400U, 32000U })
+                for (unsigned rate : { 44100U, 48000U, 96000U, 88200U, 192000U, 176400U, 32000U })
                     if (snd_pcm_hw_params_test_rate(input.get(), in, rate, 0) == 0
                         && snd_pcm_hw_params_test_rate(output.get(), out, rate, 0) == 0)
                         device.rates.push_back(static_cast<int>(rate));
